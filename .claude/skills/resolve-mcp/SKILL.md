@@ -36,7 +36,7 @@ Use it where it is strongest, and leave edits to the guarded tools.
 | Read what a grade's nodes actually contain, with CDL equivalents | `describe_grade` |
 | Write a LUT or DCTL | `generate_lut`, `write_dctl` (files land in `LUT/MCP`) |
 | Check whether a scripting call exists on *this* build | `search_scripting_api`, `get_scripting_api` |
-| Learn what changed in Resolve since your training | `get_whats_new` |
+| Learn what changed in Resolve since your training | `get_whats_new` (on Studio 21.2 its changelog stops at 21.0.4; nothing for 21.1 or 21.2, so check those elsewhere) |
 | Fusion tool input IDs and DCTL syntax | `get_scripting_docs` |
 | Optional AI-model packages some API calls need | `list_extras_packages` (ask before `install_extras_package`, downloads are GBs) |
 

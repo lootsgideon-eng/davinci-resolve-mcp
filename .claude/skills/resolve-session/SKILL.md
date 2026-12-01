@@ -52,7 +52,9 @@ orientation, not an audit.
    connected, say so. Its `search_scripting_api` reads the stubs that ship with
    *this* build, so it is the quickest way to settle an `unknown`. If this
    repo's version ledger is older than the Resolve build, `get_whats_new` with
-   the ledger's last build lists what Resolve added since.
+   the ledger's last build lists what Resolve added since. It is not complete:
+   on Studio 21.2 its changelog stops at 21.0.4, so an empty answer for 21.1+
+   does not mean nothing changed.
 
 3. **Report the current project.**
 
