@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.utils import analysis_caps as _analysis_caps
+from src.utils.proc import OPTION_LIKE_PATH_REFUSED, option_like_path_error
 
 # Caps preference reader — server.py registers a provider that reads the
 # media-analysis prefs file. Until then, the default preset is used.
@@ -200,6 +201,86 @@ def _annotate_clip_vision_failure(clip_result: Dict[str, Any], vision: Any) -> N
         })
 
 
+# Transcription statuses that mean "never attempted", as opposed to "attempted
+# and did not produce a transcript". Transcription is on by default
+# (DEFAULT_TRANSCRIPTION_ENABLED) and allow_model_download is off by default, so
+# a machine with no Whisper backend — or one that has simply not opted into model
+# downloads — reports "skipped" on every clip. Those are configuration states,
+# not clip failures, and counting them as failures fails every clip of every
+# batch on a default install.
+TRANSCRIPTION_UNATTEMPTED_STATUSES = frozenset({"skipped", "disabled", "not_implemented"})
+
+
+def transcription_attempt_failed(transcript: Any, *, enabled: bool) -> bool:
+    """True when requested transcription ran and still produced no transcript.
+
+    The vision counterpart is visual_analysis_completed, but vision defaults to
+    disabled, so it can treat every non-success as a failure. Transcription
+    defaults to enabled, so it has to separate "the backend refused to start" —
+    which is the normal state of an install without Whisper — from a real
+    failure such as a wall-clock timeout, a caps refusal, or a backend error.
+    """
+    if not enabled or not isinstance(transcript, dict):
+        return False
+    if transcript.get("success"):
+        return False
+    status = str(transcript.get("status") or "").strip().lower()
+    return status not in TRANSCRIPTION_UNATTEMPTED_STATUSES
+
+
+def transcription_options_would_attempt(transcription: Dict[str, Any]) -> bool:
+    """True when these options would actually run a transcription backend.
+
+    Mirrors _transcribe's early-outs. The local backends (whisper_cli,
+    mlx_whisper — also what a backend of None resolves to) refuse to run
+    without allow_model_download=true, whisper_cpp is not_implemented, and
+    the resolve backend is refused by design; mock and HTTP-provider
+    backends always attempt. Used by _report_missing_layers to decide
+    whether re-running an analysis could produce a transcript a cached
+    report lacks — if it could not, the cached report is as complete as a
+    fresh run would be. Known blind spot: backend None on a machine whose
+    only configured backend is an HTTP provider reports False here; name
+    the http_* backend explicitly to get cache invalidation.
+    """
+    backend = transcription.get("backend")
+    if backend in {"mock", "local_mock"}:
+        return True
+    if isinstance(backend, str) and backend.startswith(HTTP_TRANSCRIPTION_BACKEND_PREFIX):
+        return True
+    if backend in {"whisper_cpp", "resolve"}:
+        return False
+    return _coerce_bool(transcription.get("allow_model_download"), default=False)
+
+
+def _annotate_clip_transcript_failure(clip_result: Dict[str, Any], transcript: Any) -> None:
+    """Mark a clip failed when requested transcription did not complete.
+
+    execute_plan_async writes the analysis JSON and then hard-sets success True.
+    Vision already overwrites that via _annotate_clip_vision_failure; a
+    transcription timeout had no equivalent, so batch jobs counted an empty
+    transcript as succeeded. Callers gate on transcription_attempt_failed, which
+    keeps the "backend never ran" statuses out of the failure class.
+    """
+    status = ""
+    reason = ""
+    if isinstance(transcript, dict):
+        status = str(transcript.get("status") or "").strip()
+        reason = str(transcript.get("reason") or transcript.get("error") or "").strip()
+    if status == "wall_clock_timeout":
+        message = "Transcription timed out before a transcript was produced."
+        if reason:
+            message = f"{message} {reason}"
+    elif reason:
+        message = f"Transcription was requested but did not complete: {reason}"
+    else:
+        message = "Transcription was requested but did not complete."
+    clip_result.update({
+        "success": False,
+        "error": message,
+        "transcription": transcript,
+    })
+
+
 def _annotate_partial_success(manifest: Dict[str, Any]) -> None:
     """D3 — Mark batch manifests with explicit completed/failed clip-id lists.
 
@@ -326,6 +407,25 @@ from src.utils.sync_detection import detect_sync_event_capabilities
 from src.utils import analysis_memory
 
 
+def _winget_ffmpeg_bin() -> str | None:
+    """Find a complete Gyan.FFmpeg archive in WinGet's per-user package directory."""
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if not local_appdata or not Path(local_appdata).is_absolute():
+        return None
+    packages = Path(local_appdata) / "Microsoft" / "WinGet" / "Packages"
+    try:
+        candidates = sorted(packages.glob("Gyan.FFmpeg_Microsoft.Winget.Source_*/ffmpeg-*/bin"))
+    except OSError:
+        return None
+    for candidate in candidates:
+        try:
+            if (candidate / "ffmpeg.exe").is_file() and (candidate / "ffprobe.exe").is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def _ensure_path_includes_standard_tool_dirs() -> None:
     """Augment os.environ['PATH'] with common tool install dirs.
 
@@ -335,8 +435,23 @@ def _ensure_path_includes_standard_tool_dirs() -> None:
     /opt/homebrew/bin/ffprobe. Subprocess calls (subprocess.run(["ffprobe"...]))
     then also fail to find the binary. Prepending the standard tool dirs here
     fixes both detection and execution for every importer of this module.
+
+    The interpreter's own script directory is one of them, and it was missing.
+    A console script installed into the server's virtualenv — `pip install
+    openai-whisper` puts `whisper` in `venv/Scripts` on Windows, `venv/bin`
+    elsewhere — is only on PATH when that environment has been *activated*, and
+    nothing activates it: the client launches `venv/python server.py` directly.
+    So the tool was installed, working, and invisible, and `capabilities`
+    reported `whisper_cli.available: false` with no hint as to why (#153, where
+    the workaround that appeared to fix it was a shim placed on PATH by hand).
+
+    On Windows, a GUI client may also omit WinGet's FFmpeg links from PATH.
+    Append the complete package's bin directory so existing tools keep priority.
     """
     candidates = [
+        # The venv this server is running from, first: a tool installed
+        # deliberately alongside it should win over an older copy elsewhere.
+        os.path.dirname(os.path.abspath(sys.executable)),
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
         "/usr/local/bin",
@@ -348,8 +463,22 @@ def _ensure_path_includes_standard_tool_dirs() -> None:
     parts = current.split(os.pathsep) if current else []
     existing = set(parts)
     additions = [d for d in candidates if os.path.isdir(d) and d not in existing]
-    if additions:
-        os.environ["PATH"] = os.pathsep.join(additions + parts) if parts else os.pathsep.join(additions)
+    # The script dir must come first even when it is already on PATH. An
+    # activated venv puts it there, but prepending the other missing dirs in
+    # front of it would let /opt/homebrew/bin or /usr/local/bin shadow it
+    # (reported on macOS in #273's validation, where Homebrew was not yet on
+    # the inherited PATH).
+    script_dir = candidates[0]
+    front = [script_dir] if (script_dir in existing or script_dir in additions) else []
+    ordered = front + [d for d in additions if d != script_dir] + [p for p in parts if p != script_dir]
+    if sys.platform == "win32":
+        winget_bin = _winget_ffmpeg_bin()
+        if winget_bin:
+            normalized = os.path.normcase(os.path.normpath(winget_bin))
+            if all(os.path.normcase(os.path.normpath(d)) != normalized for d in ordered):
+                ordered.append(winget_bin)
+    if ordered != parts:
+        os.environ["PATH"] = os.pathsep.join(ordered)
 
 
 _ensure_path_includes_standard_tool_dirs()
@@ -2397,6 +2526,7 @@ def _kill_process_tree(pid: int) -> None:
         if os.name == "nt":
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
             )
@@ -2443,6 +2573,11 @@ def _run_command(
     try:
         proc = subprocess.Popen(
             args,
+            # Never the server's stdin: under stdio that is the JSON-RPC stream,
+            # and ffmpeg reads it as keyboard commands. The "c" in "jsonrpc"
+            # opens ffmpeg's command prompt, which then blocks waiting for a
+            # newline while eating protocol bytes (#272).
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -2498,6 +2633,48 @@ def _read_json(path: str) -> Dict[str, Any]:
         return json.load(f)
 
 
+def _drop_brain_db_and_rmtree(project_root: str, cleanup_root: str) -> bool:
+    """Delete `cleanup_root`, releasing `project_root`'s brain DB first.
+
+    `<project_root>/_soul/timeline_brain.sqlite` is held open in a
+    process-wide cache for the life of the server, and nothing else lets go of
+    it. Deleting the root underneath that handle fails differently on each
+    platform and silently on both, because rmtree runs with
+    ``ignore_errors=True``:
+
+    - Windows refuses to delete the open file, so the root survives with
+      `_soul/` and the brain-edit history still in it while the caller is told
+      it is gone.
+    - POSIX unlinks it, but the cache then hands the next writer a connection
+      to a file with no directory entry, so the write lands nowhere.
+
+    Returns whether `cleanup_root` is actually gone afterwards, so callers can
+    report a removal that happened rather than one they attempted.
+    """
+    from src.utils import timeline_brain_db as _brain_db
+
+    _brain_db.close(project_root)
+    shutil.rmtree(cleanup_root, ignore_errors=True)
+    return not os.path.isdir(cleanup_root)
+
+
+def _release_session_root(manifest: Dict[str, Any], project_root: str,
+                          cleanup_root: str) -> bool:
+    """Session-only artifact cleanup: same rule as `cleanup_artifacts`.
+
+    A session-only run ingests every report into the brain DB under
+    `project_root` and then throws the root away, and each run gets a fresh
+    temp root -- so without the release the cache accumulates one dead
+    connection per run.
+    """
+    removed = _drop_brain_db_and_rmtree(project_root, cleanup_root)
+    if not removed:
+        manifest.setdefault("memory_layer_warnings", []).append(
+            f"Could not fully remove the session analysis root: {cleanup_root}"
+        )
+    return removed
+
+
 def _ingest_report_into_db(project_root: str, report: Dict[str, Any], clip_dir: Optional[str]) -> Dict[str, Any]:
     """C1 — write a report into the DB-canonical store (rows in a transaction).
 
@@ -2542,6 +2719,9 @@ def _parse_float(value: Any) -> Optional[float]:
 
 
 def _ffprobe(path: str) -> Dict[str, Any]:
+    refused = option_like_path_error(path)
+    if refused:
+        return {"success": False, "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
     code, stdout, stderr = _run_command([
         "ffprobe",
         "-v",
@@ -2621,6 +2801,12 @@ def _ffprobe_summary(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_audio_only(technical: Dict[str, Any]) -> bool:
+    """True when ffprobe found audio stream(s) and no video stream."""
+    summary = (technical or {}).get("summary") or {}
+    return not (summary.get("video") or []) and bool(summary.get("audio") or [])
+
+
 def _media_duration_seconds(record: Dict[str, Any], technical: Dict[str, Any]) -> Optional[float]:
     summary = technical.get("summary") or {}
     duration = ((summary.get("format") or {}).get("duration_seconds"))
@@ -2633,7 +2819,13 @@ def _media_duration_seconds(record: Dict[str, Any], technical: Dict[str, Any]) -
     return None
 
 
-def _ffmpeg_stderr_filter(path: str, video_filter: Optional[str] = None, audio_filter: Optional[str] = None, frames: Optional[int] = None) -> Tuple[int, str]:
+def _ffmpeg_stderr_filter(
+    path: str,
+    video_filter: Optional[str] = None,
+    audio_filter: Optional[str] = None,
+    frames: Optional[int] = None,
+    timeout: int = COMMAND_TIMEOUT_SECONDS,
+) -> Tuple[int, str]:
     args = ["ffmpeg", "-hide_banner", "-nostats", "-i", path]
     if video_filter:
         args.extend(["-vf", video_filter])
@@ -2642,22 +2834,22 @@ def _ffmpeg_stderr_filter(path: str, video_filter: Optional[str] = None, audio_f
     if frames is not None:
         args.extend(["-frames:v", str(frames)])
     args.extend(["-f", "null", "-"])
-    code, _, stderr = _run_command(args)
+    code, _, stderr = _run_command(args, timeout=timeout)
     return code, stderr
 
 
 def _parse_loudness(stderr: str) -> Dict[str, Any]:
-    def latest(pattern: str) -> Optional[float]:
-        matches = re.findall(pattern, stderr)
-        if not matches:
-            return None
-        return _parse_float(matches[-1])
+    """EBU R128 figures from ffmpeg's `ebur128` output.
 
-    return {
-        "integrated_lufs": latest(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS"),
-        "loudness_range_lu": latest(r"LRA:\s*(-?\d+(?:\.\d+)?)\s*LU"),
-        "true_peak_dbtp": latest(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS"),
-    }
+    Delegates to `loudness_parse`, which bounds the summary block rather than taking the
+    last match in the stream. `ebur128`'s per-frame progress lines carry their own `I:`,
+    `LRA:` and peak fields, so a last-match read is right only while the summary happens
+    to print last — and when it is not, the numbers still parse and a single frame is
+    reported as a programme measurement, with nothing to notice.
+    """
+    from src.utils import loudness_parse
+
+    return dict(loudness_parse.parse_loudness(stderr, to_float=_parse_float))
 
 
 def _parse_scene_changes(stderr: str) -> List[Dict[str, Any]]:
@@ -2786,25 +2978,45 @@ def _parse_idet(stderr: str) -> Dict[str, Any]:
     }
 
 
+# The four whole-file measurements `_readthrough_analysis` makes. They used to be four
+# ffmpeg runs, and every run decoded the whole file: `-af` alone does not drop the video
+# stream from a null output, so the loudness and silence passes decoded every frame just
+# as the scene and black passes did, and each video pass decoded the audio too. One run
+# with `split`/`asplit` decodes each stream once and feeds all four filters. Each parser
+# below matches only its own filter's lines, so sharing one stderr changes no result.
+# A missing stream behaves as it did per pass: ffmpeg skips the -vf or -af it cannot
+# use, exits 0, and that filter's parser finds nothing.
+_SCENE_SCORE_FILTER = "select='gt(scene,0)',metadata=print:key=lavfi.scene_score,showinfo"
+_BLACKDETECT_FILTER = "blackdetect=d=0.5:pix_th=0.10"
+_LOUDNESS_FILTER = "ebur128=peak=true"
+_SILENCEDETECT_FILTER = "silencedetect=noise=-50dB:d=1"
+_READTHROUGH_VIDEO_FILTER = f"split[scene][black];[scene]{_SCENE_SCORE_FILTER},nullsink;[black]{_BLACKDETECT_FILTER}"
+_READTHROUGH_AUDIO_FILTER = f"asplit[loud][silence];[loud]{_LOUDNESS_FILTER},anullsink;[silence]{_SILENCEDETECT_FILTER}"
+
+
 def _readthrough_analysis(path: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {"success": True}
 
-    loud_code, loud_stderr = _ffmpeg_stderr_filter(path, audio_filter="ebur128=peak=true")
+    # The one run carries the timeout budget of the four it replaces, so a file whose
+    # slowest pass (scene scoring) finished in time before still finishes in time.
+    code, stderr = _ffmpeg_stderr_filter(
+        path,
+        video_filter=_READTHROUGH_VIDEO_FILTER,
+        audio_filter=_READTHROUGH_AUDIO_FILTER,
+        timeout=COMMAND_TIMEOUT_SECONDS * 4,
+    )
+
     result["loudness"] = {
-        "success": loud_code == 0,
-        "metrics": _parse_loudness(loud_stderr),
+        "success": code == 0,
+        "metrics": _parse_loudness(stderr),
     }
 
-    # Adaptive scene detection. One ffmpeg pass dumps a (pts_time, scene_score) pair
+    # Adaptive scene detection. The scene branch dumps a (pts_time, scene_score) pair
     # for every frame whose scene score is > 0 (i.e. every non-first frame); we then
     # compute a content-aware threshold from that distribution and keep peaks above it.
     # Replaces the legacy hardcoded ``gt(scene,0.3)``, which was too coarse on
     # high-motion content (missed real cuts) and too sensitive on locked-off content.
-    scene_code, scene_stderr = _ffmpeg_stderr_filter(
-        path,
-        video_filter="select='gt(scene,0)',metadata=print:key=lavfi.scene_score,showinfo",
-    )
-    scene_score_pairs = _parse_scene_score_pairs(scene_stderr)
+    scene_score_pairs = _parse_scene_score_pairs(stderr)
     scene_threshold, scene_threshold_stats = _adaptive_scene_threshold(scene_score_pairs)
     adaptive_scene_items = [
         {"time_seconds": pts, "score": score}
@@ -2812,22 +3024,20 @@ def _readthrough_analysis(path: str) -> Dict[str, Any]:
         if score is not None and score > scene_threshold
     ]
     result["scenes"] = {
-        "success": scene_code == 0,
+        "success": code == 0,
         "items": adaptive_scene_items,
         "threshold": scene_threshold,
         "threshold_stats": scene_threshold_stats,
     }
 
-    black_code, black_stderr = _ffmpeg_stderr_filter(path, video_filter="blackdetect=d=0.5:pix_th=0.10")
     result["black_frames"] = {
-        "success": black_code == 0,
-        "items": _parse_blackdetect(black_stderr),
+        "success": code == 0,
+        "items": _parse_blackdetect(stderr),
     }
 
-    silence_code, silence_stderr = _ffmpeg_stderr_filter(path, audio_filter="silencedetect=noise=-50dB:d=1")
     result["silence"] = {
-        "success": silence_code == 0,
-        "items": _parse_silencedetect(silence_stderr),
+        "success": code == 0,
+        "items": _parse_silencedetect(stderr),
     }
 
     idet_code, idet_stderr = _ffmpeg_stderr_filter(path, video_filter="idet", frames=500)
@@ -3339,7 +3549,7 @@ def _raw_frame(path: str, time_seconds: float, width: int = 96, height: int = 54
         "-",
     ]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=180, check=False)
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False)
     except (subprocess.TimeoutExpired, OSError):
         return None
     expected = width * height * 3
@@ -3597,7 +3807,19 @@ def _report_missing_layers(report: Dict[str, Any], depth: str, options: Dict[str
     if _coerce_bool(transcription.get("enabled"), default=DEFAULT_TRANSCRIPTION_ENABLED):
         transcript = report.get("transcription") or {}
         if not transcript.get("success") or transcript.get("status") == "skipped":
-            missing.append("transcription")
+            # A transcript-less report is a missing layer only when a re-run
+            # could supply the transcript: either the cached payload shows a
+            # real attempt that failed (a retry may fix a timeout), or the
+            # current options would now actually run a backend. Transcription
+            # is enabled by default while allow_model_download is not, so on a
+            # stock install every report carries a declined "skipped" payload —
+            # counting that as missing made every cached report reusable=False
+            # forever, silently defeating cache reuse with full re-analysis
+            # that could never produce the transcript either.
+            if transcription_attempt_failed(
+                transcript, enabled=True
+            ) or transcription_options_would_attempt(transcription):
+                missing.append("transcription")
     vision = options.get("vision") or {}
     if _coerce_bool(vision.get("enabled"), default=False):
         visual = report.get("visual") or {}
@@ -4087,6 +4309,11 @@ def _transcribe_with_whisper_cli(path: str, artifacts: Dict[str, Any], transcrip
     whisper = shutil.which("whisper")
     if not whisper:
         return {"success": False, "status": "skipped", "backend": "whisper_cli", "reason": "whisper CLI not found"}
+    refused = option_like_path_error(path)
+    if refused:
+        # The path is whisper's bare first operand, so argparse would read it
+        # as an option (#350).
+        return {"success": False, "backend": "whisper_cli", "code": OPTION_LIKE_PATH_REFUSED, "error": refused}
     work_dir = os.path.join(os.path.dirname(artifacts.get("transcript_json") or artifacts["analysis_json"]), "transcript-work")
     os.makedirs(work_dir, exist_ok=True)
     # Default to capturing per-word timestamps so editor / word-snap features
@@ -5680,10 +5907,30 @@ async def execute_plan_async(
         transcript = _transcribe(source, artifacts, options, caps)
         vision = await _maybe_run_vision_analysis(record, motion, options, artifacts, caps, vision_runner)
         vision_pending = vision_is_pending_host_analysis(vision)
+        if (
+            vision_requested(options)
+            and not visual_analysis_completed(vision)
+            and _is_audio_only(technical)
+        ):
+            # No video stream means there is nothing to see: vision does not
+            # apply, so its non-completion is not a clip failure.
+            vision = {
+                "success": True,
+                "status": "not_applicable",
+                "reason": "Audio-only media has no video stream.",
+            }
         vision_failed = (
             vision_requested(options)
+            and vision.get("status") != "not_applicable"
             and not vision_pending
             and not visual_analysis_completed(vision)
+        )
+        transcript_failed = transcription_attempt_failed(
+            transcript,
+            enabled=_coerce_bool(
+                (options.get("transcription") or {}).get("enabled"),
+                default=DEFAULT_TRANSCRIPTION_ENABLED,
+            ),
         )
         frame_count = int(clip_plan.get("analysis_keyframe_budget") or 0)
         marker_plan = _build_clip_marker_plan(
@@ -5745,6 +5992,8 @@ async def execute_plan_async(
             manifest["vision_pending"] = True
         elif vision_failed:
             _annotate_clip_vision_failure(clip_result, vision)
+        if transcript_failed:
+            _annotate_clip_transcript_failure(clip_result, transcript)
         manifest["clips"].append(clip_result)
 
     manifest["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -5858,8 +6107,9 @@ async def execute_plan_async(
                     and _is_relative_to(output_root, candidate)
                 ):
                     cleanup_root = candidate
-            shutil.rmtree(cleanup_root, ignore_errors=True)
-            manifest["artifacts_cleaned_up"] = True
+            manifest["artifacts_cleaned_up"] = _release_session_root(
+                manifest, output_root, cleanup_root
+            )
             manifest["artifact_cleanup_root"] = cleanup_root
 
     return manifest
@@ -6944,7 +7194,14 @@ def cleanup_artifacts(project_root: str, *, frames_only: bool = True) -> Dict[st
                     shutil.rmtree(full, ignore_errors=True)
                     removed.append(full)
     else:
-        shutil.rmtree(root, ignore_errors=True)
+        # The whole root goes, including `_soul/timeline_brain.sqlite`.
+        if not _drop_brain_db_and_rmtree(root, root):
+            return {
+                "success": False,
+                "error": f"Could not fully remove the project analysis root: {root}",
+                "removed": removed,
+                "frames_only": frames_only,
+            }
         removed.append(root)
     return {"success": True, "removed": removed, "frames_only": frames_only}
 

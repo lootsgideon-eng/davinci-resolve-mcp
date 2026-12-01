@@ -3,8 +3,7 @@ name: resolve-conform
 description: Conforming, relinking, and finishing prep in the DaVinci Resolve MCP. Apply when importing/relinking editorial, checking a conform against a reference, repairing reversed/retimed subclips, tracing grades across a re-conform, building relink plans, or QCing a conformed timeline frame-by-frame — live in a running Resolve OR offline against .drt/.drp files and the project DB. Routes to the live conform tools, the offline conform QC engine, and the online-editor craft skill.
 ---
 
-# Resolve Conform / Interchange — Claude Code Skill
-
+# Resolve Conform / Interchange
 Bridges online-editing / finishing *craft* to this repo's *tools*.
 
 - **Craft / finishing** — the global `online-editor` skill (conform, relink,
@@ -14,6 +13,21 @@ Bridges online-editing / finishing *craft* to this repo's *tools*.
   (the `timeline` conform/interchange boundary).
 - **Offline conform engine** — `resolve-advanced/README.md` → `conform`,
   `color_trace`, `offline_ref`, `editorial`, `drt`, `project_db`.
+
+## No Resolve? The work does not have to stop
+
+`timeline author_offline` writes an importable timeline (`drt` / `otio` / `edl`) from a
+file-path clip plan without any connection, and every not-connected error now carries an
+`offline_alternative` block pointing at it.
+
+Say plainly what happened: the live operation failed and a file was written — the
+timeline is not in a project until someone imports it. Read the warnings back too.
+`media_tc_origin_assumed` is the one that matters: OTIO source frames are
+timecode-absolute, and an event without `media_start_tc_frame` imports as an *empty*
+timeline with no error at all.
+
+Default to `drt` (Resolve-native, project version 17 / Resolve 21.0 — older builds need
+`drt downgrade`). Pick `otio` when the plan carries retimes; a `.drt` flattens them.
 
 ## Two servers
 
@@ -72,16 +86,39 @@ source. It also does:
   `masterFrames − 1 − endoffset` (live-validated); DB-level repair.
 - **Sequence lineage store + diff** — hashed timeline snapshots, diff, rollback.
 - **Per-cut frame QC** — oracle-frame vs reference-render compare (scale-corrected;
-  red/yellow/cyan verdicts), the standard finishing QC.
+  red/yellow/cyan verdicts), the standard finishing QC. Each cut is judged at the
+  first frame CLEAR of its transition windows (inside one the reference is a blend,
+  or black for a fade); Resolve's own FCP7 export ingests with `-1` edges resolved
+  to junctions and its absent `pproTicksIn` tolerated (`<in>` is the source frame).
 - **Reference-render compare** — build a `REF_OFFLINE` verdict when a burn-in-free
   reference exists.
 
 ## Carrying grades across a re-conform
 
-`color_trace` matches clips across projects → a **trace plan** for carrying grades
-through a re-conform (pairs with the `resolve-color` skill's `drx grade_transfer`).
-For "what changed between cuts," use `editorial.turnover_changelist`
-(see `resolve-edit`).
+Native ColorTrace keys on timecode/name/order inside one project and gives up on
+renames, reorders, retimes and stringouts. The MCP path is two calls:
+
+1. **Advanced server, no Resolve needed** — `color_trace plan` with
+   `sourceProjectName`/`sourceTimeline` (graded) and `targetProjectName`/`targetTimeline`
+   (the new cut), plus `emitDir` under the system temp dir. Projects in a **Postgres /
+   network / cloud library** have no `Project.db` to open: export each with
+   `project_manager safe_project_export` (`allow_non_mcp_name: true`, works without
+   loading the project) and pass `sourceDrp` / `targetDrp` instead. It matches on media
+   identity (pool id / file path / reel / file name + source-range overlap — a
+   stringout's graded sections resolve by overlap) and only falls back to names.
+   Read `summary.byMethod`, `ambiguous`, and each match's `confidence`; it writes a
+   lossless `.drx` per graded match and returns `planPath`.
+2. **Live server** — open the target project and timeline, then
+   `timeline_item_color apply_trace_plan` with `plan_path` and `dry_run: true` to
+   get the resolution table (every entry is `apply` or `skip` + reason). Re-call
+   without `dry_run` for a confirm_token, then with it to apply. `version_name`
+   adds a local version per clip first so the previous grade survives; the
+   timeline is archived to the Archive bin before anything is replaced.
+
+Say plainly what did not resolve: `live_item_not_found`, `ambiguous_live_item`
+and `below_min_confidence` entries are reported, never guessed. For a single look,
+the `resolve-color` skill's `drx grade_transfer` is the lighter tool. For "what
+changed between cuts," use `editorial.turnover_changelist` (see `resolve-edit`).
 
 ## Offline-reference clips
 

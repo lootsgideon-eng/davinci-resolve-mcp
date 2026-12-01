@@ -5,8 +5,17 @@ for inspecting Resolve state, running source-safe media analysis, drilling into
 analyzed clips and shots, fixing analysis output inline, reviewing timeline
 edit history, driving Resolve's local AI operations, and managing preferences.
 
-The panel is a local HTTP server (default `http://127.0.0.1:8765`). It does not
-expose a network listener beyond loopback and does not modify source media.
+The panel is a local HTTP server (default `http://127.0.0.1:8765`). It binds
+loopback only — a non-loopback `--host` / `host` is refused, with no override —
+and does not modify source media.
+
+Every launch mints a per-launch bearer token. The launcher hands it to the
+browser in the URL fragment (`http://127.0.0.1:8765/#token=…`); the panel
+answers 401 to every request that doesn't carry it, so **use the exact URL the
+launcher prints or `open_control_panel` returns** — a bare
+`http://127.0.0.1:8765` shows a "Control panel locked" screen. Requests with a
+non-loopback `Host` or `Origin`, or a non-JSON `POST`, are rejected outright
+(DNS-rebinding / CSRF guards). See `SECURITY.md` for the full posture.
 
 ## Launching the panel
 
@@ -22,7 +31,11 @@ resolve_control(action="open_control_panel")
 ```
 
 Once running, `resolve_control(action="control_panel_status")` checks the
-pidfile and `resolve_control(action="close_control_panel")` stops it.
+pidfile (`~/.davinci-resolve-mcp/control_panel.json`, 0600 — it holds the
+token) and returns the token-bearing URL; `resolve_control(action="close_control_panel")`
+stops it. A panel whose token is not on record (e.g. one that survived an MCP
+restart from before this scheme) is reported as `stale_running`; re-call
+`open_control_panel` with `force_restart=true` to relaunch it.
 
 ## Navigation and deep links
 
@@ -87,6 +100,19 @@ transcript lines by similarity to your query. Once cross-clip entity
 detection has run (`detect_entities` + a one-frame-per-cluster confirmation
 in chat), a `Recurring across this bin` card lists the labeled people,
 places, and objects with their shot counts.
+
+Use **Enlarge / review** on a card to inspect its complete analyzed frame without
+cropping. Previous/Next (or arrow keys) follow the visible bin order. **Include**
+(`I`) and **Exclude** (`X`) save the selection and advance after readback;
+**Unreviewed** (`U`) clears the decision without advancing. Ratings save independently
+and do not clear exclusions. The selection filter can show all, non-excluded,
+or excluded clips; it applies to the bin browser, not search results.
+
+Selections are stored as `user.selection` corrections alongside existing notes
+and ratings. They express review preferences, not automatic timeline edits.
+Previews use existing analyzed frames, so their resolution depends on the analysis;
+this does not generate proxies or stream original media. Existing clip detail
+controls remain available for notes and metadata edits.
 
 ### Clip detail
 
@@ -179,7 +205,9 @@ created, and render time against the active tier, and the AI-ops ledger
   identity, and Media Pool inventory.
 - **MCP** — server identity, detected Resolve scripting paths, transport
   status (with a start button for the networked mode), and per-client install
-  status with one-click install/repair for every supported harness.
+  status with one-click install/repair for every supported harness. That
+  install also provisions the `resolve-advanced` Node packages the live
+  subtitle preset path imports.
 - **Storage** — the analysis root, search index, and jobs database paths and
   sizes for the active project.
 - **Tools** — runtime helpers (ffprobe, ffmpeg, Whisper backends, OpenCV)

@@ -1,6 +1,9 @@
 """Project, render, cache, cloud, and project-property tools."""
 
 from src.granular.common import *  # noqa: F401,F403
+from src.utils.bool_params import recognised_bool
+from src.utils.page_lock import restoring_page
+from src.utils.render_target import missing_target_dir, missing_target_dir_message
 
 resolve = ResolveProxy()
 
@@ -61,6 +64,7 @@ def get_project_setting(setting_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
 def set_project_setting(setting_name: str, setting_value: Any) -> str:
     """Set a project setting to the specified value.
     
@@ -138,7 +142,7 @@ def open_project(name: str) -> str:
 
 
 @mcp.tool()
-def create_project(name: str, media_location_path: str = None) -> str:
+def create_project(name: str, media_location_path: Optional[str] = None) -> str:
     """Create a new project with the given name.
     
     Args:
@@ -250,6 +254,7 @@ def save_project() -> str:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def close_project() -> str:
     """Close the current project.
     
@@ -306,6 +311,7 @@ def get_cache_settings() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_cache_mode(mode: str) -> str:
     """Set cache mode for the current project.
     
@@ -340,6 +346,7 @@ def set_cache_mode(mode: str) -> str:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_optimized_media_mode(mode: str) -> str:
     """Set optimized media mode for the current project.
     
@@ -374,6 +381,7 @@ def set_optimized_media_mode(mode: str) -> str:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_proxy_mode(mode: str) -> str:
     """Set proxy media mode for the current project.
     
@@ -408,6 +416,7 @@ def set_proxy_mode(mode: str) -> str:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_proxy_quality(quality: str) -> str:
     """Set proxy media quality for the current project.
     
@@ -442,6 +451,7 @@ def set_proxy_quality(quality: str) -> str:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_cache_path(path_type: str, path: str) -> str:
     """Set cache file path for the current project.
     
@@ -501,6 +511,7 @@ def create_cloud_project_tool(
 
 
 @mcp.tool()
+@granular_destructive_op()
 def load_cloud_project_tool(
     project_name: Optional[str] = None,
     project_media_path: Optional[str] = None,
@@ -594,6 +605,7 @@ def get_project_property_endpoint(property_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_project_property_tool(property_name: str, property_value: Any) -> str:
     """Set a project property value.
     
@@ -624,6 +636,7 @@ def get_timeline_format() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_timeline_format_tool(width: int, height: int, frame_rate: float, interlaced: bool = False) -> str:
     """Set timeline format (resolution and frame rate).
     
@@ -657,6 +670,7 @@ def get_superscale_settings_endpoint() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_superscale_settings_tool(enabled: bool, quality: int = 0) -> str:
     """Set SuperScale settings for the current project.
     
@@ -695,6 +709,7 @@ def get_color_settings_endpoint() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_color_science_mode_tool(mode: str) -> str:
     """Set color science mode for the current project.
     
@@ -714,7 +729,8 @@ def set_color_science_mode_tool(mode: str) -> str:
 
 
 @mcp.tool()
-def set_color_space_tool(color_space: str, gamma: str = None) -> str:
+@granular_destructive_op()
+def set_color_space_tool(color_space: str, gamma: Optional[str] = None) -> str:
     """Set timeline color space and gamma.
     
     Args:
@@ -756,26 +772,49 @@ def get_project_info_endpoint() -> Dict[str, Any]:
     return get_project_info(current_project)
 
 
-@mcp.tool()
-def archive_project(project_name: str, archive_path: str, archive_src_media: bool = True, archive_render_cache: bool = True, archive_proxy_media: bool = False) -> Dict[str, Any]:
-    """Archive a project to a file with optional media.
+@mcp.tool(annotations=DESTRUCTIVE_TOOL)
+@granular_destructive_op()
+def archive_project(project_name: str, archive_path: str, archive_src_media: bool = False,
+                    archive_render_cache: bool = False, archive_proxy_media: bool = False,
+                    acknowledge_trap: bool = False) -> Dict[str, Any]:
+    """Archive a project to a file. On Resolve 21.1.0.14 this never produces an archive.
+
+    Measured: with source media and proxies off, ArchiveProject returns False and
+    writes nothing, open or closed. With either on it crashes Resolve and loses
+    unsaved work in the open project. So every flag defaults off, and the two
+    crashing flags are refused unless acknowledge_trap is true. The result
+    reports what the native call returned. See src/utils/archive_guard.py.
 
     Args:
         project_name: Name of the project to archive.
-        archive_path: Absolute path for the archive file (.dra).
-        archive_src_media: Include source media in archive. Default: True.
-        archive_render_cache: Include render cache. Default: True.
-        archive_proxy_media: Include proxy media. Default: False.
+        archive_path: Absolute path for the archive (.dra).
+        archive_src_media: Include source media. Crashes Resolve 21.1.0.14. Default: False.
+        archive_render_cache: Include render cache. Default: False.
+        archive_proxy_media: Include proxy media. Crashes Resolve 21.1.0.14. Default: False.
+        acknowledge_trap: Must be true to send either crashing flag.
     """
+    from src.utils import archive_guard
+    flags, flag_err = archive_guard.read_flags({
+        "src_media": archive_src_media, "render_cache": archive_render_cache,
+        "proxy_media": archive_proxy_media})
+    if flag_err:
+        return {"error": flag_err}
+    if not acknowledge_trap:
+        refused = archive_guard.crash_refusal("granular", "archive_project", flags)
+        if refused:
+            return refused
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
     pm = resolve.GetProjectManager()
-    result = pm.ArchiveProject(project_name, archive_path, archive_src_media, archive_render_cache, archive_proxy_media)
-    return {"success": bool(result), "project_name": project_name, "archive_path": archive_path}
+    native = pm.ArchiveProject(project_name, archive_path, flags["src_media"],
+                               flags["render_cache"], flags["proxy_media"])
+    return archive_guard.outcome(native, flags, project_name=project_name,
+                                 archive_path=archive_path)
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_project(project_name: str) -> Dict[str, Any]:
     """Delete a project from the current database. WARNING: This is irreversible.
 
@@ -810,6 +849,7 @@ def create_project_folder(folder_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_project_folder(folder_name: str) -> Dict[str, Any]:
     """Delete a folder from the current project folder location.
 
@@ -953,6 +993,7 @@ def get_database_list() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_current_database(db_info: Dict[str, str]) -> Dict[str, Any]:
     """Switch to a different database.
 
@@ -968,6 +1009,7 @@ def set_current_database(db_info: Dict[str, str]) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_project_name(name: str) -> Dict[str, Any]:
     """Rename the current project.
 
@@ -1017,6 +1059,7 @@ def get_project_preset_list() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_project_preset(preset_name: str) -> Dict[str, Any]:
     """Apply a project preset to the current project.
 
@@ -1034,6 +1077,7 @@ def set_project_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_render_job(job_id: str) -> Dict[str, Any]:
     """Delete a specific render job by its ID.
 
@@ -1067,6 +1111,11 @@ def get_render_job_list() -> Dict[str, Any]:
 def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mode: bool = False) -> Dict[str, Any]:
     """Start rendering jobs. If no job IDs specified, renders all queued jobs.
 
+    StartRendering is state-dependent on Resolve 21.1 (api_truth
+    'Project.StartRendering'): a freshly configured job can return False and
+    stay Ready while an identical later job completes. Check job status and the
+    output file afterwards; this tool does not retry.
+
     Args:
         job_ids: Optional list of job IDs to render. If None, renders all.
         is_interactive_mode: If True, enables interactive rendering mode.
@@ -1085,6 +1134,7 @@ def start_rendering_jobs(job_ids: Optional[List[str]] = None, is_interactive_mod
 
 
 @mcp.tool()
+@granular_destructive_op()
 def stop_rendering() -> Dict[str, Any]:
     """Stop the current rendering process."""
     resolve = get_resolve()
@@ -1111,6 +1161,7 @@ def is_rendering_in_progress() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def load_render_preset(preset_name: str) -> Dict[str, Any]:
     """Load a render preset by name.
 
@@ -1145,6 +1196,7 @@ def save_as_new_render_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_render_preset(preset_name: str) -> Dict[str, Any]:
     """Delete a render preset.
 
@@ -1162,6 +1214,7 @@ def delete_render_preset(preset_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     """Set render settings for the current project.
 
@@ -1170,7 +1223,8 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     Args:
         settings: Dict of render settings. All documented keys are forwarded:
             SelectAllFrames (bool), MarkIn (int), MarkOut (int),
-            TargetDir (str), CustomName (str), UniqueFilenameStyle (0=Prefix/1=Suffix),
+            TargetDir (str; must be an existing directory, refused before the
+            call otherwise), CustomName (str), UniqueFilenameStyle (0=Prefix/1=Suffix),
             ExportVideo (bool), ExportAudio (bool), FormatWidth (int),
             FormatHeight (int), FrameRate (float), PixelAspectRatio (float),
             VideoQuality (int/str), AudioCodec (str), AudioBitDepth (int),
@@ -1178,8 +1232,22 @@ def set_render_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
             ExportAlpha (bool), EncodingProfile (str), MultiPassEncode (bool),
             AlphaMode (int), NetworkOptimization (bool), ClipStartFrame (int),
             TimelineStartTimecode (str), ReplaceExistingFilesInPlace (bool),
-            ExportSubtitle (bool), SubtitleFormat ("BurnIn", "EmbeddedCaptions", "SeparateFile").
+            ExportSubtitle (bool), SubtitleFormat ("BurnIn", "EmbeddedCaptions", "SeparateFile"),
+            and the Resolve 21.1 typed keys UseUniqueFilenames (bool; "true"/"false"
+            strings are coerced, anything else is refused before the call) and
+            AudioFormat (audio file extension, e.g. "wav"; documented for
+            ExportVideo false). A True return means the settings were taken, not
+            that a render will succeed: verify job status and the output file
+            after starting (see api_truth 'Project.StartRendering').
     """
+    if isinstance(settings, dict) and "UseUniqueFilenames" in settings:
+        coerced = recognised_bool(settings["UseUniqueFilenames"])
+        if coerced is None:
+            return {"error": "UseUniqueFilenames must be a boolean (true/false)"}
+        settings = dict(settings, UseUniqueFilenames=coerced)
+    missing_target = missing_target_dir(settings)
+    if missing_target is not None:
+        return {"error": missing_target_dir_message(missing_target)}
     resolve = get_resolve()
     if resolve is None:
         return {"error": "Not connected to DaVinci Resolve"}
@@ -1254,6 +1322,7 @@ def get_current_render_format_and_codec() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_current_render_format_and_codec(format_name: str, codec_name: str) -> Dict[str, Any]:
     """Set the render format and codec.
 
@@ -1292,11 +1361,15 @@ def get_current_render_mode() -> Dict[str, Any]:
     project = resolve.GetProjectManager().GetCurrentProject()
     if not project:
         return {"error": "No project currently open"}
-    mode = project.GetCurrentRenderMode()
+    # The getter itself switches Resolve to the Deliver page (api_truth
+    # 'Project.GetCurrentRenderMode'); a read must not move the user.
+    with restoring_page(resolve, what="a render-mode read"):
+        mode = project.GetCurrentRenderMode()
     return {"render_mode": mode, "mode_name": "Individual Clips" if mode == 0 else "Single Clip"}
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_current_render_mode(mode: int) -> Dict[str, Any]:
     """Set the render mode.
 
@@ -1375,6 +1448,7 @@ def insert_audio_to_current_track(file_path: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def load_burn_in_preset(preset_name: str) -> Dict[str, Any]:
     """Load a burn-in preset by name for the project.
 
@@ -1441,6 +1515,7 @@ def add_color_group(group_name: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_color_group(group_name: str) -> Dict[str, Any]:
     """Delete a color group from the current project.
 
@@ -1588,6 +1663,7 @@ def add_render_job() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def load_cloud_project(project_name: str, project_media_path: str, sync_mode: str = "proxy") -> Dict[str, Any]:
     """Load a cloud project from DaVinci Resolve cloud.
 

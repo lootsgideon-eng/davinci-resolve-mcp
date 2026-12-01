@@ -17,10 +17,21 @@ import { probeMedia } from './ffprobe-media.mjs';
 /** "HH:MM:SS:FF" (or ';' DF) → integer frames at fps. Returns null if unparseable. */
 export function tcToFrames(tc, fps) {
   if (typeof tc !== 'string' || !fps) return null;
-  const m = /^(\d{1,2}):(\d{2}):(\d{2})[:;](\d{2,3})$/.exec(tc.trim());
+  const raw = tc.trim();
+  const m = /^(\d{1,2}):(\d{2}):(\d{2})[:;](\d{2,3})$/.exec(raw);
   if (!m) return null;
   const [, h, mm, s, f] = m.map(Number);
-  return Math.round((h * 3600 + mm * 60 + s) * fps) + f;
+  // Nominal-base counting, matching framesToTc below and Resolve's own
+  // GetStartFrame (measured, Studio 19.1.3.7) — the exact-rate product made
+  // the tc->frames->tc round trip asymmetric at NTSC rates.
+  const nominal = Math.round(fps);
+  let frames = (h * 3600 + mm * 60 + s) * nominal + f;
+  if (raw.includes(';')) {
+    const dropped = Math.round(nominal * 0.0666666667);
+    const totalMinutes = h * 60 + mm;
+    frames -= dropped * (totalMinutes - Math.floor(totalMinutes / 10));
+  }
+  return frames;
 }
 
 export function framesToTc(frames, fps) {
@@ -121,11 +132,15 @@ export function syncByTC(clips, opts = {}) {
   const longTake = opts.longTakeFrames ?? 3600; // ~2min @30 → "long take" where drift matters
   const pics = clips.filter((c) => c.type === 'picture');
   const sounds = clips.filter((c) => c.type === 'sound');
-  const spanOf = (c) => {
+  // Spans are in timecode frames of `baseFps` (the picture's rate), so a sound clip at another
+  // rate is compared at the same timecode, not at the same frame count.
+  const spanOf = (c, baseFps = c.fps) => {
     const start = tcToFrames(c.tcStart, c.fps);
     if (start == null) return null;
     const len = c.durationFrames ?? (c.tcEnd ? tcToFrames(c.tcEnd, c.fps) - start : null);
-    return { start, end: len != null ? start + len : null, len };
+    const k = Math.round(baseFps) / Math.round(c.fps);
+    const at = (n) => (k === 1 ? n : Math.round(n * k));
+    return { start: at(start), end: len != null ? at(start + len) : null, len: len != null ? at(len) : null };
   };
   const pairs = [];
   const mos = [];
@@ -140,7 +155,7 @@ export function syncByTC(clips, opts = {}) {
       bestOverlap = -1;
     for (const snd of sounds) {
       if (usedSound.has(snd.id)) continue;
-      const ss = spanOf(snd);
+      const ss = spanOf(snd, pic.fps);
       if (!ps || !ss || ps.end == null || ss.end == null) continue;
       const overlap = Math.min(ps.end, ss.end) - Math.max(ps.start, ss.start);
       if (overlap > bestOverlap) {

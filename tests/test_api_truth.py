@@ -50,6 +50,89 @@ class LookupTest(unittest.TestCase):
         self.assertIn("off-by-one", entry["tags"])
         self.assertIn("exclusive", entry["reality"].lower())
 
+    def test_timeline_endframe_exclusive_bound_recorded(self):
+        # Timeline.GetEndFrame() is one past the last frame, so a timeline's
+        # frame count is end - start. Two readers shipped end - start + 1
+        # until v4.8.21 (PR #269); the ledger must say which it is.
+        hits = lookup_api_truth("GetEndFrame")
+        entry = next(
+            (e for e in hits if e["symbol"].startswith("Timeline.GetEndFrame")),
+            None,
+        )
+        self.assertIsNotNone(entry)
+        self.assertIn("off-by-one", entry["tags"])
+        self.assertIn("exclusive", entry["reality"].lower())
+        self.assertIn("GetEndFrame() - GetStartFrame()", entry["recommended"])
+
+    def test_issue_336_corrections_are_recorded(self):
+        # Four of the six calls first reported as broken worked once the
+        # reporter measured them on a timeline whose clips sat inside its own
+        # range. A withdrawn entry stays in the ledger, so a later reader of
+        # the issue finds the correction, but it leaves the Blackmagic report.
+        withdrawn = (
+            "Timeline.DeleteGaps",
+            "Timeline.ExportFrame",
+            "TimelineItem.SetPosition / Timeline.MoveItems",
+            "TimelineItem.AddMarker at relative frame 0",
+        )
+        for symbol in withdrawn:
+            entry = next(e for e in API_TRUTH if e["symbol"] == symbol)
+            self.assertTrue(entry["reality"].startswith("WITHDRAWN"), symbol)
+            self.assertNotIn("submit", entry)
+            self.assertNotIn("silent-failure", entry["tags"], symbol)
+            self.assertNotIn("unreliable-return", entry["tags"], symbol)
+
+        album = next(e for e in API_TRUTH if e["symbol"] == "MediaPool.AddToPhotoAlbum")
+        self.assertIn("returned None", album["reality"])
+        self.assertIn("21.2.0.6", album["reality"])
+        self.assertEqual(album.get("submit"), "bug")
+
+        position = next(
+            e for e in API_TRUTH
+            if e["symbol"] == "TimelineItem.SetPosition / Timeline.MoveItems"
+        )
+        # The withdrawal rests on a different build from the first report, so
+        # the entry has to keep both readings and say what was never measured.
+        self.assertIn("21.2.0.6", position["reality"])
+        self.assertIn("21.1.2.10", position["reality"])
+        self.assertIn("not known", position["reality"])
+        # The 21.2.0.6 re-run found the methods take a position dict; a bare
+        # int returns False for every input and reads like a broken method.
+        self.assertIn("startFrame", position["signature"])
+        self.assertIn("bare-int", position["reality"])
+        self.assertIn("dict", position["recommended"])
+
+        marker = next(
+            e for e in API_TRUTH
+            if e["symbol"] == "TimelineItem.AddMarker at relative frame 0"
+        )
+        self.assertIn("TimelineItem.GetMarkers()", marker["reality"])
+        self.assertIn("Timeline.GetMarkers()", marker["reality"])
+        self.assertFalse(any(
+            e["symbol"] == "Timeline.AddMarker at relative frame 0" for e in API_TRUTH
+        ))
+
+        record = next(
+            e for e in API_TRUTH
+            if e["symbol"].startswith("MediaPool.AppendToTimeline clipInfo recordFrame")
+        )
+        self.assertIn("duration 0", record["reality"])
+
+        offset = next(
+            entry for entry in API_TRUTH
+            if entry["symbol"] == "TimelineItem.SetLeftOffset"
+        )
+        # The flag refuses a mapped action. Nothing calls SetLeftOffset, so
+        # the fact stays in the ledger without a refusal that can never fire.
+        self.assertNotIn("destroys_prior_work", offset)
+        self.assertIn("outside", offset["reality"])
+        # Narrowed, not withdrawn: the runaway extension came from the clip
+        # sitting outside the timeline's range, and did not reproduce.
+        self.assertFalse(offset["reality"].startswith("WITHDRAWN"))
+        self.assertIn("not recorded as destructive", offset["reality"])
+        self.assertNotIn("destructive", offset["tags"])
+        self.assertNotIn("submit", offset)
+
     def test_entries_well_formed(self):
         for e in API_TRUTH:
             self.assertIn("symbol", e)

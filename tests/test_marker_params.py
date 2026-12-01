@@ -1,14 +1,18 @@
 import unittest
 
 import src.server as compound
+from tests._envelope_helpers import domain_payload
 from tests._error_envelope_helpers import err_message
 
 
 def _strip_versioning(d):
-    """Return a copy of a result dict with the destructive_hook _versioning key removed."""
-    if not isinstance(d, dict):
-        return d
-    return {k: v for k, v in d.items() if k != "_versioning"}
+    """Return a copy of a result dict with the additive private envelopes removed.
+
+    `_versioning` (destructive hook) and `_operation` (operation envelope) both
+    ride alongside the domain payload without shadowing it; these tests are
+    about the domain shape.
+    """
+    return domain_payload(d)
 
 
 class TimelineStub:
@@ -28,11 +32,13 @@ class TimelineStub:
         current_timecode="01:00:00:12",
         start_frame=86400,
         start_timecode="01:00:00:00",
+        apply_timecode_writes=True,
     ):
         self.fps = fps
         self.current_timecode = current_timecode
         self.start_frame = start_frame
         self.start_timecode = start_timecode
+        self.apply_timecode_writes = apply_timecode_writes
         self.add_calls = []
         self.deleted_frames = []
         self.update_custom_data_calls = []
@@ -58,6 +64,8 @@ class TimelineStub:
 
     def SetCurrentTimecode(self, timecode):
         self.set_timecode_calls.append(timecode)
+        if self.apply_timecode_writes:
+            self.current_timecode = timecode
         return True
 
     def AddMarker(self, *args):
@@ -124,6 +132,51 @@ class TimelineMarkerParamTest(unittest.TestCase):
     def test_add_defaults_to_current_playhead_relative_to_start(self):
         # Playhead TC 01:00:00:12 on an hour-start timeline is marker frame 12.
         out = compound.timeline_markers("add", {"color": "green"})
+
+        self.assertEqual(_strip_versioning(out), {"success": True, "frame": 12})
+        self.assertEqual(
+            self.timeline.add_calls[-1],
+            (12, "Green", "Marker", "", 1, ""),
+        )
+
+    def test_add_dry_run_returns_preview_without_adding_marker(self):
+        out = compound.timeline_markers(
+            "add",
+            {
+                "frame": 12,
+                "color": "green",
+                "name": "Review",
+                "note": "Check audio",
+                "duration": 4,
+                "custom_data": "marker-12",
+                "dry_run": True,
+            },
+        )
+
+        self.assertEqual(
+            _strip_versioning(out),
+            {
+                "success": True,
+                "dry_run": True,
+                "executed": False,
+                "would_change": {
+                    "operation": "timeline_markers.add",
+                    "frame": 12,
+                    "color": "Green",
+                    "name": "Review",
+                    "note": "Check audio",
+                    "duration": 4,
+                    "custom_data": "marker-12",
+                },
+            },
+        )
+        self.assertEqual(self.timeline.add_calls, [])
+
+    def test_add_dry_run_false_string_adds_marker(self):
+        out = compound.timeline_markers(
+            "add",
+            {"frame": 12, "color": "green", "dry_run": "false"},
+        )
 
         self.assertEqual(_strip_versioning(out), {"success": True, "frame": 12})
         self.assertEqual(
@@ -204,8 +257,47 @@ class TimelineMarkerParamTest(unittest.TestCase):
             "set_current_timecode", {"timecode": "00:00:21:03"}
         )
 
-        self.assertEqual(_strip_versioning(out), {"success": True})
+        self.assertEqual(_strip_versioning(out), {
+            "success": True,
+            "requested": "00:00:21:03",
+            "target": "01:00:11:03",
+            "before": "01:00:00:12",
+            "actual": "01:00:11:03",
+            "api_success": True,
+            "verified": True,
+        })
         self.assertEqual(self.timeline.set_timecode_calls, ["01:00:11:03"])
+
+    def test_set_current_timecode_true_with_wrong_readback_is_structured_failure(self):
+        self.timeline.apply_timecode_writes = False
+
+        out = compound.timeline_markers(
+            "set_current_timecode", {"timecode": "01:00:11:03"}
+        )
+
+        self.assertFalse(out["success"])
+        self.assertTrue(out["api_success"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["requested"], "01:00:11:03")
+        self.assertEqual(out["target"], "01:00:11:03")
+        self.assertEqual(out["before"], "01:00:00:12")
+        self.assertEqual(out["actual"], "01:00:00:12")
+        self.assertEqual(out["error"]["code"], "TIMECODE_READBACK_MISMATCH")
+        self.assertEqual(out["error"]["state"]["actual"], "01:00:00:12")
+
+    def test_set_current_timecode_compares_by_frame_not_string(self):
+        # #373 landed comparing by frame: Resolve reporting the same playhead
+        # with a different separator or padding is a seek that landed.
+        for requested, reported in (("01:00:11:03", "01:00:11;03"), ("1:00:11:03", "01:00:11:03"),
+                                    ("01:00:11:03", "01:00:11:03")):
+            with self.subTest(requested=requested):
+                self.timeline.current_timecode = "01:00:00:12"
+                self.timeline.SetCurrentTimecode = lambda tc, r=reported: (
+                    setattr(self.timeline, "current_timecode", r) or True)
+                out = compound.timeline_markers("set_current_timecode", {"timecode": requested})
+                self.assertTrue(out["success"], out)
+                self.assertTrue(out["verified"])
+                self.assertEqual(out["actual"], reported)
 
     def test_set_current_timecode_absolute_passes_through(self):
         self.timeline.start_frame = 86160
@@ -238,9 +330,12 @@ class TimelineMarkerParamTest(unittest.TestCase):
         self.timeline.start_frame = 107892
         self.timeline.start_timecode = "01:00:00;00"
 
-        compound.timeline_markers("set_current_timecode", {"timecode": "00:01:00;02"})
+        out = compound.timeline_markers("set_current_timecode", {"timecode": "00:01:00;02"})
 
         self.assertEqual(self.timeline.set_timecode_calls, ["01:01:00;02"])
+        self.assertTrue(out["success"])
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["actual"], "01:01:00;02")
 
     def test_frame_id_to_timecode_drop_frame_round_trips(self):
         for frame in (0, 2, 1799, 1800, 3597, 3598, 17981, 17982, 107892, 109692):
@@ -325,3 +420,34 @@ class TimelineMarkerParamTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CrossLanguageTimecodePinsTest(unittest.TestCase):
+    """The Node converters (editorial/media-inventory/seq-container) and this
+    Python family must agree on the canonical NTSC values, measured against
+    Resolve itself (GetStartFrame, Studio 19.1.3.7). The Node side pins the
+    same numbers in resolve-advanced/test/ntsc-timecode.test.mjs — a change
+    that moves one side must move both."""
+
+    def test_ndf_2997_is_nominal(self):
+        from src.server import _timecode_to_frame_id
+        frames, err = _timecode_to_frame_id("01:00:00:00", 29.97)
+        self.assertIsNone(err)
+        self.assertEqual(frames, 108000)
+
+    def test_df_2997_drops_108_per_hour(self):
+        from src.server import _timecode_to_frame_id
+        frames, err = _timecode_to_frame_id("01:00:00;00", 29.97)
+        self.assertIsNone(err)
+        self.assertEqual(frames, 107892)
+
+    def test_ndf_23976_is_nominal_24_base(self):
+        from src.server import _timecode_to_frame_id
+        frames, err = _timecode_to_frame_id("01:00:00:00", 23.976)
+        self.assertIsNone(err)
+        self.assertEqual(frames, 86400)
+
+    def test_multicam_util_agrees(self):
+        from src.utils.multicam import timecode_to_frames
+        self.assertEqual(timecode_to_frames("01:00:00:00", 29.97), 108000)
+        self.assertEqual(timecode_to_frames("01:00:00;00", 29.97, drop_frame=True), 107892)

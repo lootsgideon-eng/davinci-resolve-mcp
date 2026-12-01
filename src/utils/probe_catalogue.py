@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any, List
 
 from src.utils.mode_matrix import Probe
+from .resolve_writes import set_current_timeline, describe_switch_failure
 
 CATALOGUE: List[Probe] = []
 
@@ -237,6 +238,10 @@ def _probe_pool_clip_marker_roundtrip(ctx):
 
 @probe("pool.append_to_timeline", "media_pool", timeout=60, needs=("clip", "timeline"), destructive=True)
 def _probe_pool_append_to_timeline(ctx):
+    from src.utils.subtitle_append_guard import is_subtitle_item
+    if is_subtitle_item(ctx.clip):
+        return ("refused: a subtitle clipInfo aborts Resolve on 21.1.2 "
+                "and on free 21.0.3.7 (Sm2MpObject.cpp:546, issue #335)")
     pool = ctx.project.GetMediaPool()
     before = ctx.timeline.GetEndFrame()
     frames = int(ctx.clip.GetClipProperty("Frames") or 0)
@@ -503,7 +508,9 @@ def _probe_render_to_disk(ctx):
     job = ctx.project.AddRenderJob()
     if not job:
         return False
-    ctx.project.StartRendering(job, isInteractiveMode=False)
+    # Positional: the free-edition bridge proxies Resolve calls positionally,
+    # and a keyword argument dies inside _BoundMethod (PR #165's bug class).
+    ctx.project.StartRendering(job, False)
     deadline = _t.monotonic() + 420
     while ctx.project.IsRenderingInProgress() and _t.monotonic() < deadline:
         _t.sleep(1)
@@ -731,11 +738,22 @@ def _probe_editorial_nested(ctx):
               if (c.GetClipProperty("Type") or "") == "Timeline"]
     if not nested:
         return None
-    ctx.project.SetCurrentTimeline(outer)
+    # AppendToTimeline writes to the CURRENT timeline, so a discarded False
+    # here would nest the clip into ctx.timeline and then count PROBE_OUTER's
+    # empty track -- a measurement of the wrong timeline, reported as this one's.
+    switched, detail = set_current_timeline(ctx.project, outer)
+    if not switched:
+        return describe_switch_failure(detail, "nesting the probe timeline")
     appended = pool.AppendToTimeline([{"mediaPoolItem": nested[0]}])
     count = len(outer.GetItemListInTrack("video", 1) or [])
-    ctx.project.SetCurrentTimeline(ctx.timeline)
-    return f"{bool(appended)}/{count}"
+    restored, restore_detail = set_current_timeline(ctx.project, ctx.timeline)
+    result = f"{bool(appended)}/{count}"
+    if not restored:
+        # The measurement stands; the teardown did not. Say so in the result
+        # rather than leaving the next probe on PROBE_OUTER without warning.
+        result += " (probe timeline left current: " + \
+            describe_switch_failure(restore_detail, "restoring the probe timeline") + ")"
+    return result
 
 
 @probe("editorial.set_clips_linked", "editorial", timeout=90, needs=("timeline",),
@@ -762,9 +780,11 @@ def _probe_projectlevel_render_preset(ctx):
 
 @probe("projectlevel.export_burn_in_preset", "projectlevel", timeout=120, destructive=True)
 def _probe_projectlevel_burnin(ctx):
-    path = ctx.work / "burnin.preset"
-    ok = ctx.resolve.ExportBurnInPreset("Default", str(path))
-    return combine(ok, path.exists() and path.stat().st_size > 0)
+    # Resolve treats the export path as a folder and writes <name>.xml inside it.
+    folder = ctx.work / "burnin"
+    ok = ctx.resolve.ExportBurnInPreset("Default", str(folder))
+    written = folder / "Default.xml"
+    return combine(ok, written.is_file() and written.stat().st_size > 0)
 
 
 @probe("projectlevel.archive_project", "projectlevel", timeout=600, destructive=True,

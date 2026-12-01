@@ -26,6 +26,14 @@ Every release bump must update all version surfaces:
 - `src/granular/common.py`
 - `install.py`
 - `package.json`
+- `package-lock.json` — regenerate with `npm install --package-lock-only`, do
+  not hand-edit the version. It carries the version in two places and, more
+  importantly, the resolved dependency tree. When it disagrees with
+  `package.json`, **`npm ci` refuses to install at all** (`EUSAGE — Missing: X
+  from lock file`), which breaks CI, fresh clones, and container builds while
+  `npm install` and `npm publish` stay green and hide it. The
+  `tests.test_import` guard `test_package_lock_in_sync` fails the suite on
+  either drift.
 - README version badge
 - README current stats or latest-release summary when they changed
 - `README.zh-CN.md` — the Simplified Chinese translation. Update its version
@@ -34,6 +42,10 @@ Every release bump must update all version surfaces:
   and the language switcher at the top of `README.md`** — a translation that
   silently lags is worse than no translation, because its version line then
   makes a claim that is false. No drift guard covers this; it is a human check.
+- `README.zh-TW.md` — the Traditional Chinese (Taiwan) translation. Same rules
+  as `README.zh-CN.md`: update its version badge and the
+  `本翻譯對應 vX.Y.Z 版 README` line, carry over substantive English changes, or
+  delete the file and its entry in the language switchers if it cannot be kept current.
 - `CHANGELOG.md` latest release entry
 - `docs/reference/api-limitations.md` when any `submit`-tagged entry in
   `src/utils/api_truth.py` was added or changed (a newly documented Resolve API
@@ -62,15 +74,32 @@ Always run static checks before release:
 
 ```bash
 venv/bin/python tests/test_import.py
+npm install --package-lock-only --no-audit --no-fund   # re-stage package-lock.json if it moved
 venv/bin/python scripts/audit_api_parity.py
 venv/bin/python scripts/gen_api_limitations.py --check
+venv/bin/python scripts/audit_readwrite_symmetry.py --check
 node scripts/agent-rules/generate.mjs --check
-venv/bin/python -m unittest tests.test_static_undefined_names tests.test_duplicate_definitions tests.test_action_list_drift tests.test_panel_docs_drift tests.test_doc_tool_counts tests.test_agent_rules_drift
+venv/bin/python -m unittest tests.test_static_undefined_names tests.test_duplicate_definitions tests.test_action_list_drift tests.test_panel_docs_drift tests.test_doc_tool_counts tests.test_agent_rules_drift tests.test_release_surface_drift
 node bin/davinci-resolve-mcp.mjs --help
 node bin/davinci-resolve-mcp.mjs --version
 npm pack --dry-run
 git diff --check
 ```
+
+`test_import` carries `test_package_lock_in_sync`, which is the actual gate on the
+lockfile: it asserts both version fields and the root dependency blocks match
+`package.json`. Run the `npm install --package-lock-only` line above first so the
+regeneration is in the working tree when the test reads it — that ordering is why
+the check is a regeneration followed by a test, not a `git diff --exit-code`,
+which would fire on the release bump's own legitimate change.
+
+`test_release_surface_drift` is the gate on the version bump itself: it asserts
+the README badge, the `README.zh-CN.md` badge and its `本翻译对应 vX.Y.Z` line, the
+`README.zh-TW.md` badge and its `本翻譯對應 vX.Y.Z` line, and
+a `CHANGELOG.md` entry all match `package.json`. It was not in this list until
+v3.2.2, and v3.2.1 shipped with a zh-CN badge still reading v3.2.0 as a direct
+result — every other gate passed, because none of them looks at a version
+surface. Run it before tagging, not after.
 
 `test_duplicate_definitions` asserts no module-level name is defined twice under
 `src/`. A second `def foo` silently replaces the first, and in a module the size
@@ -129,9 +158,26 @@ that only diffs `GetStart()`/`GetDuration()` will call that green. Known-broken
 cases are declared in the harness rather than skipped, so a fix reports
 `UNEXPECTED PASS` and fails until the docs describing it are updated.
 
+The harness needs a **Resolve 21.x host**: it authors the Resolve 21 project
+format, which 19.x refuses at `ImportProject`, so on 19.x it stops with
+`CANNOT RUN` (exit 2) instead of reporting every case as a failure. External
+scripting is Studio-only, so it also cannot drive the free edition. When no
+21.x Studio is available, say in the release notes that the harness was not
+run and why; a manual import into the free edition (as done for
+`place_fusion_title` on 21.1.0) is evidence for that one case, not a harness
+pass.
+
 The same rule generalises: **"the file round-trips" and "Resolve honours it" are
 different claims.** Only a live import establishes the second one. Do not write
 "verified live" in a doc unless a runnable command produced that result.
+
+**Changes to `install.py`'s verification or summary must run the installer's live
+probe.** It is the offline suite's one live test, and it is opt-in, because its
+child process reaches the open Resolve past the offline guard:
+
+```bash
+RESOLVE_VERIFY=1 venv/bin/python -m unittest tests.test_scripting_lib_discovery.SetupExitStatusTests.test_the_live_probe_agrees_with_the_summary
+```
 
 Examples:
 
@@ -180,7 +226,16 @@ should say that no behavior changed.
    ```
 
 6. Push `main`.
-7. Create and push the annotated tag:
+7. Create and push the annotated tag. **Push one release tag at a time and wait
+   for its `Publish npm package` run to finish before pushing the next.** Runs for
+   tags pushed together execute in parallel, and npm points `latest` at whichever
+   publish finishes *last*: on 2026-09-15 v4.6.0–v4.6.2 pushed in one command
+   finished in the order 4.6.1, 4.6.2, 4.6.0, and `latest` landed on 4.6.0. The
+   workflow's final step now re-points `latest` at the highest published version
+   when it lags, but it is a backstop, not the plan — the trusted-publishing token
+   may not be allowed to edit dist-tags, in which case the fix is
+   `npm dist-tag add davinci-resolve-mcp@X.Y.Z latest` by a logged-in maintainer,
+   or simply the next release's publish, which sets `latest` itself.
 
    ```bash
    git tag -a v2.4.1 -m "v2.4.1"

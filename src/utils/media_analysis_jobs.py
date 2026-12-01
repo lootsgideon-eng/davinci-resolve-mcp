@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from src.utils.bool_params import coerce_bool
+
 from src.utils.media_analysis import (
     ANALYSIS_VERSION,
     build_analysis_index,
@@ -641,7 +643,7 @@ def _finish_job_if_complete(
     _event(conn, job_id, "info", "Batch job completed", counts)
     conn.commit()
     summarize_reports(root)
-    if params.get("auto_build_index", True) and not index_already_refreshed:
+    if coerce_bool(params.get("auto_build_index"), True) and not index_already_refreshed:
         _auto_build_index(conn, root, job_id, "Analysis index rebuilt")
 
 
@@ -745,6 +747,8 @@ def run_batch_job_slice(
                     _event(conn, job_id, "info", f"Clip {row['position'] + 1} {status}", {"clip": clip_result.get("record")})
                 else:
                     error = clip_result.get("error") or manifest.get("error") or "Clip analysis failed"
+                    if not isinstance(error, str):
+                        error = str(error)
                     conn.execute(
                         """
                         UPDATE job_clips
@@ -752,6 +756,10 @@ def run_batch_job_slice(
                         WHERE id = ?
                         """,
                         (error, completed_at, completed_at, row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE jobs SET last_error = ?, updated_at = ? WHERE job_id = ?",
+                        (error, completed_at, job_id),
                     )
                     processed.append({"position": row["position"], "status": "failed", "error": error})
                     _event(conn, job_id, "error", f"Clip {row['position'] + 1} failed", {"error": error})
@@ -766,12 +774,16 @@ def run_batch_job_slice(
                     (str(exc), completed_at, completed_at, row["id"]),
                 )
                 processed.append({"position": row["position"], "status": "failed", "error": str(exc)})
+                conn.execute(
+                    "UPDATE jobs SET last_error = ?, updated_at = ? WHERE job_id = ?",
+                    (str(exc), completed_at, job_id),
+                )
                 _event(conn, job_id, "error", f"Clip {row['position'] + 1} raised an exception", {"error": str(exc)})
             _sync_job_counts(conn, job_id)
             conn.commit()
 
         index_refreshed = False
-        if params.get("auto_build_index", True) and any(
+        if coerce_bool(params.get("auto_build_index"), True) and any(
             row.get("status") in {"succeeded", "skipped"} for row in processed
         ):
             _auto_build_index(conn, root, job_id, "Analysis index refreshed after batch slice")

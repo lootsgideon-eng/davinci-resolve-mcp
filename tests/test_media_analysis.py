@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -13,6 +14,8 @@ import unittest.mock
 from typing import Any, Dict, Optional
 
 from src import server as _server_module
+from src.utils import media_analysis as _media_analysis_module
+from src.utils import timeline_brain_db
 from src.server import (
     _apply_media_analysis_clip_markers,
     _apply_sync_event_markers,
@@ -21,6 +24,7 @@ from src.server import (
     _media_analysis_effective_preferences,
     _media_analysis_merge_metadata_field,
     _media_analysis_marker_candidates_from_report,
+    _media_analysis_plan_project_root,
     _media_analysis_metadata_writeback_enabled,
     _media_analysis_missing_capabilities_response,
     _media_analysis_publish_confirmed,
@@ -336,6 +340,22 @@ class TimelineProjectStub:
 
 
 class MediaAnalysisPlanningTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def _analysis_tmp(self):
+        """A temp dir whose cached SQLite handles close before it is removed.
+
+        These tests run analysis into `tmp`, which opens
+        `_soul/timeline_brain.sqlite` through the cached connection. Windows
+        cannot delete the directory while that handle is open, and an
+        `addCleanup` registered inside the block runs too late: after the
+        `with` has already tried to remove it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                yield tmp
+            finally:
+                timeline_brain_db.close_all()
+
     def _write_synthetic_media(self, source):
         cmd = [
             "ffmpeg",
@@ -406,7 +426,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("example-project", out["project_root"])
 
     def test_dashboard_context_switch_scopes_active_project_root_and_related_versions(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             analysis_root = os.path.join(tmp, "analysis")
             previous = resolve_output_root(
                 project_name="Example Project",
@@ -440,7 +460,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertNotIn("setPanel(", menu_branch)
 
     def test_output_root_rejects_source_adjacent_writes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "camera-card")
             os.makedirs(source_dir)
             source = os.path.join(source_dir, "A001_C001.mov")
@@ -518,7 +538,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_resolve_clip_directory_reuses_legacy_clip_id_folder(self):
         """Migration: a folder written under the old clip_id-first basis is
         reused on the next write instead of being orphaned under a new name."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             record = {
                 "clip_name": "c0001.mp4",
@@ -537,7 +557,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
     def test_resolve_clip_directory_reuses_folder_after_rename(self):
         """A renamed clip writes back into its existing folder (no orphan)."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             record = {
                 "clip_name": "c0001.mp4",
@@ -554,7 +574,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             )
 
     def test_resolve_clip_directory_mints_canonical_path_when_absent(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             record = {
                 "clip_name": "c0001.mp4",
@@ -574,7 +594,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         return clip_dir
 
     def test_clip_index_indexes_all_stable_ids_from_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             self._write_report(
                 project_root,
@@ -600,7 +620,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         """The edge the manifest exists for: a clip analyzed while online (folder
         hashed on file path) that the live inventory later reports offline with
         no file path, only a clip_id. The index still resolves it. #51."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             online = {
                 "clip_name": "c0001.mp4",
@@ -624,7 +644,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertEqual(entry["analysis_status"], "analyzed")
 
     def test_clip_index_rebuilds_when_report_added(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             self._write_report(
                 project_root, "a-aaaaaaaa0001",
@@ -645,7 +665,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
     def test_analysis_status_counts_renamed_clip_as_analyzed(self):
         """Issue #51: a clip renamed after analysis still counts as analyzed."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             record = {
                 "clip_name": "c0001.mp4",
@@ -675,7 +695,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_analysis_status_counts_renamed_clip_from_reused_job_report(self):
         """Issue #51: rename also resolves via the jobs DB when the report is
         a reused batch report living outside the local clips/ dir."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "active-root")
             os.makedirs(project_root, exist_ok=True)
             record = {
@@ -809,7 +829,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         })
         self.assertIsNone(error)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             artifacts = {
                 "analysis_json": os.path.join(tmp, "analysis.json"),
                 "transcript_json": os.path.join(tmp, "transcript.json"),
@@ -852,7 +872,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             "response_field": "result",
         }
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             result = _transcribe_with_http_provider(
                 "/tmp/source.wav",
                 {"analysis_json": os.path.join(tmp, "analysis.json")},
@@ -864,7 +884,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(result["error"], "HTTP transcription response did not include 'result'.")
 
     def test_request_capabilities_report_host_chat_paths_vision(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             previous = os.environ.get("DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS")
             os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = os.path.join(tmp, "prefs.json")
             try:
@@ -888,7 +908,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                     os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = previous
 
     def test_host_chat_paths_payload_emits_frame_paths_and_commit_action(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             frame_path = os.path.join(tmp, "frame.jpg")
             with open(frame_path, "wb") as handle:
                 handle.write(b"sample-frame-bytes")
@@ -931,7 +951,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         The host chat needs this table to author one shot_descriptions entry per shot,
         grounded in the specific frame_indices for that shot rather than nearest neighbours.
         """
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             frames_dir = os.path.join(tmp, "frames")
             os.makedirs(frames_dir, exist_ok=True)
             paths = []
@@ -985,7 +1005,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         temporally-nearest analysis_keyframe's description into every adjacent shot,
         producing wrong labels for shots without a per-shot keyframe.
         """
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             clip_dir = os.path.join(project_root, "clips", "shotty")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1057,7 +1077,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         the fallback must NOT pick a far-away keyframe — it should land on the
         clip_summary-tagged fallback so the marker is honest about being unverified.
         """
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             clip_dir = os.path.join(project_root, "clips", "partial")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1117,7 +1137,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertNotIn("Opening fisheye", shot_markers["shot-003"]["visual_description"])
 
     def test_commit_visual_analysis_merges_into_existing_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             clip_dir = os.path.join(project_root, "clips", "demo-clip")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1169,7 +1189,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertIn("empty", updated["visual"]["editing_notes"]["search_tags"])
 
     def test_commit_visual_analysis_rejects_mismatched_vision_token(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             clip_dir = os.path.join(project_root, "clips", "demo-clip")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1254,7 +1274,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             def GetMarkers(self):
                 return self.markers
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "20260517_sample-fc314309e4")
             clip_dir = os.path.join(project_root, "clips", "demo-clip")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1300,7 +1320,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 "clip_analysis_markers": {"markers": [], "marker_count": 0},
             }
             report_path = os.path.join(clip_dir, "analysis.json")
-            with open(report_path, "w") as handle:
+            with open(report_path, "w", encoding="utf-8") as handle:
                 json.dump(report, handle)
 
             clip = _PublishClipStub("clip-pub-1", "demo.mp4", media_file)
@@ -1359,7 +1379,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
     def test_review_api_list_clip_shot_frame(self):
         """V2 Review API: bin grid + clip detail + shot detail + frame serving."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "demo-project-aabbccdd")
             clip_dir = os.path.join(project_root, "clips", "demo-clip")
             os.makedirs(os.path.join(clip_dir, "frames"), exist_ok=True)
@@ -1387,7 +1407,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                     ],
                 },
             }
-            with open(os.path.join(clip_dir, "analysis.json"), "w") as h:
+            with open(os.path.join(clip_dir, "analysis.json"), "w", encoding="utf-8") as h:
                 json.dump(report, h)
             jpeg = b"\xff\xd8\xff\xd9"
             with open(os.path.join(clip_dir, "frames", "sampled_0001.jpg"), "wb") as h:
@@ -1418,7 +1438,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
     def test_review_api_follows_reusable_batch_report_paths(self):
         """Review API includes reusable reports referenced by the active project's job DB."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             active_root = os.path.join(tmp, "active-project-aabbccdd")
             source_root = os.path.join(tmp, "source-project-eeff001122")
             clip_dir = os.path.join(source_root, "clips", "reused-clip")
@@ -1485,7 +1505,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
 
     def test_commit_visual_analysis_preserves_human_corrections(self):
         """V2 trust-but-fix-optionally contract: re-analysis preserves human edits."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             project_root = os.path.join(tmp, "project-root")
             clip_dir = os.path.join(project_root, "clips", "demo-clip")
             os.makedirs(clip_dir, exist_ok=True)
@@ -1854,7 +1874,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertTrue(applied["success"])
         self.assertEqual(len(clip.GetMarkers()), 5)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             previous = os.environ.get("DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS")
             os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = os.path.join(tmp, "prefs.json")
             try:
@@ -1918,7 +1938,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         underlying choice. The saved-default preference is still persisted for
         forward-compat when the gate is reopened.
         """
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             previous = os.environ.get("DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS")
             os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = os.path.join(tmp, "prefs.json")
             try:
@@ -1954,7 +1974,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                     os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = previous
 
     def test_setup_tool_sets_conversation_defaults(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             previous_analysis = os.environ.get("DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS")
             previous_updates = os.environ.get(update_check.ENV_STATE_PATH)
             os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = os.path.join(tmp, "analysis-prefs.json")
@@ -2048,7 +2068,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                     os.environ[update_check.ENV_STATE_PATH] = previous_updates
 
     def test_media_analysis_defaults_turn_on_host_chat_paths_vision(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             previous = os.environ.get("DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS")
             os.environ["DAVINCI_RESOLVE_MCP_MEDIA_ANALYSIS_PREFS"] = os.path.join(tmp, "prefs.json")
             try:
@@ -2154,6 +2174,20 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertFalse(scene["changed"])
         self.assertEqual(scene["reason"], "preserved_existing_fill_empty_field")
 
+    def test_publish_metadata_merge_keeps_backslashes_in_new_analysis_literally(self):
+        # The owned block used to be a re.sub replacement string, so a Windows
+        # path raised "bad escape \F" and "\t" turned into a tab.
+        new_text = "Source: D:\\Footage\\day1\\take\\1.mov, group \\1, tab \\t"
+        comments = _media_analysis_merge_metadata_field(
+            "Comments",
+            "Assistant note\n\n[DaVinci Resolve MCP Analysis]\nold\n[/DaVinci Resolve MCP Analysis]",
+            new_text,
+            {},
+        )
+        self.assertTrue(comments["changed"])
+        self.assertIn(new_text, comments["value"])
+        self.assertNotIn("old", comments["value"])
+
     def test_publish_metadata_provenance_uses_namespaced_third_party_keys(self):
         provenance = _media_analysis_provenance_metadata(
             {
@@ -2169,7 +2203,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("Description", provenance["davinci_resolve_mcp.changed_fields"])
 
     def test_build_plan_reports_artifacts_under_project_root(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             records = [{
@@ -2203,7 +2237,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["analysis_keyframe_budget_per_clip"], 8)
 
     def test_build_plan_allows_chat_context_vision_without_external_provider_env(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             records = [{
@@ -2237,7 +2271,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["capability_gaps"], [])
 
     def test_build_plan_hints_when_transcription_available_but_explicitly_disabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             records = [{
@@ -2270,7 +2304,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertTrue(any("Transcription is available but disabled" in note for note in plan["notes"]))
 
     def test_build_plan_defaults_transcription_on_for_standard_depth(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             records = [{
@@ -2301,7 +2335,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("transcript_json", plan["clips"][0]["artifacts"])
 
     def test_build_plan_blocks_default_transcription_when_backend_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             records = [{
@@ -2335,7 +2369,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("install", response["next_step"].lower())
 
     def test_build_plan_reuses_existing_complete_report(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             open(source, "wb").close()
@@ -2401,7 +2435,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(manifest["clips"][0]["cache_status"], "reusable")
 
     def test_build_plan_detects_stale_source_signature(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as f:
@@ -2470,7 +2504,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("source_size_bytes_changed", plan["clips"][0]["existing_report"]["cache_issues"])
 
     def test_build_plan_reuses_report_from_same_name_project_version_root(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2544,7 +2578,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertTrue(plan["clips"][0]["artifacts"]["analysis_json"].startswith(active_root))
 
     def test_build_plan_searches_related_project_roots_by_default(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2619,7 +2653,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["clips"][0]["existing_report"]["path"], report_path)
 
     def test_build_plan_can_disable_related_project_root_search(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2682,7 +2716,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["clips"][0]["cache_status"], "miss")
 
     def test_build_plan_reuses_report_path_from_clip_record_metadata(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2810,7 +2844,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertIn("standard_metadata_fields", records[0]["analysis_provenance"])
 
     def test_build_plan_reuses_global_registry_when_related_search_disabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2880,7 +2914,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["reuse_summary"]["sources"]["analysis_registry"], 1)
 
     def test_plan_blocks_silent_reanalysis_when_provenance_report_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2929,7 +2963,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(executed["status"], "reuse_blocked")
 
     def test_force_refresh_bypasses_reuse_block(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             with open(source, "wb") as handle:
@@ -2969,7 +3003,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["clips"][0]["cache_status"], "refresh_forced")
 
     def test_build_plan_force_refresh_bypasses_reuse(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             open(source, "wb").close()
@@ -3026,7 +3060,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertNotIn("existing_report", plan["clips"][0])
 
     def test_build_plan_does_not_reuse_when_requested_vision_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source = os.path.join(tmp, "source", "A001_C001.mov")
             os.makedirs(os.path.dirname(source))
             open(source, "wb").close()
@@ -3084,7 +3118,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(plan["clips"][0]["existing_report"]["missing_layers"], ["vision"])
 
     def test_bin_target_recurses_and_dedupes_sources(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             path_a = os.path.join(tmp, "A001_C001.mov")
             path_b = os.path.join(tmp, "A001_C002.mov")
             root = FolderStub("Master", clips=[
@@ -3104,7 +3138,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertTrue(any("Deduped 1" in warning for warning in warnings))
 
     def test_project_string_target_normalizes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             path_a = os.path.join(tmp, "A001_C001.mov")
             root = FolderStub("Master", clips=[ClipStub("A001_C001.mov", "clip-1", path_a)])
             records, target, warnings, err = _media_analysis_records_from_target(
@@ -3119,7 +3153,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
 
     def test_selected_string_target_normalizes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             path_a = os.path.join(tmp, "A001_C001.mov")
             selected = ClipStub("A001_C001.mov", "clip-1", path_a)
             records, target, warnings, err = _media_analysis_records_from_target(
@@ -3134,7 +3168,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
 
     def test_clips_target_uses_explicit_clip_ids_and_rejects_non_analyzable(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             path_a = os.path.join(tmp, "A001_C001.mov")
             with open(path_a, "wb") as handle:
                 handle.write(b"placeholder")
@@ -3153,7 +3187,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         self.assertTrue(any("Skipping non-analyzable clip" in warning for warning in warnings))
 
     def test_sequence_target_collects_used_assets_and_occurrences(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             path_a = os.path.join(tmp, "A001_C001.mov")
             path_b = os.path.join(tmp, "A001_C002.wav")
             clip_a = ClipStub("A001_C001.mov", "clip-1", path_a)
@@ -3196,7 +3230,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_execute_standard_pipeline_with_synthetic_media(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "davinci-resolve-mcp-analysis")
             os.makedirs(source_dir)
@@ -3299,7 +3333,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_execute_session_pipeline_returns_reports_and_cleans_artifacts(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             session_root = os.path.join(tmp, "session-analysis")
             os.makedirs(source_dir)
@@ -3354,7 +3388,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_execute_emits_pending_host_analysis_when_vision_requested(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "davinci-resolve-mcp-analysis")
             os.makedirs(source_dir)
@@ -3409,7 +3443,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         The runner contract: same signature as before, return dict matches schema."""
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "davinci-resolve-mcp-analysis")
             os.makedirs(source_dir)
@@ -3511,7 +3545,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         from tests.test_analysis_store import make_report
         from src.utils import analysis_store, timeline_brain_db
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             os.makedirs(source_dir)
             source = os.path.join(source_dir, "sample clip.mp4")
@@ -3597,7 +3631,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         from tests.test_analysis_store import make_report
         from src.utils import timeline_brain_db
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             os.makedirs(source_dir)
             source = os.path.join(source_dir, "reuse clip.mp4")
@@ -3676,7 +3710,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 prov.get("missing_reports") or [], key=lambda r: str(r.get("report_path")))
             return out
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             root = os.path.join(tmp, "analysis-root")
             os.makedirs(root)
             self.addCleanup(timeline_brain_db.close_all)
@@ -3722,7 +3756,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         from src.utils import analysis_store, timeline_brain_db
         from src.utils.media_analysis import summarize_reports
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             root = os.path.join(tmp, "analysis-root")
             os.makedirs(root)
             self.addCleanup(timeline_brain_db.close_all)
@@ -3746,7 +3780,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         from tests.test_analysis_store import make_report
         from src.utils.media_analysis import summarize_reports
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             root = os.path.join(tmp, "analysis-root")
             clip_dir = os.path.join(root, "clips", "legacy-clip")
             os.makedirs(clip_dir)
@@ -3757,7 +3791,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertEqual(summary["clip_reports"], 1)
 
     def test_build_analysis_index_queries_reports_without_image_columns(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             os.makedirs(source_dir)
             source = os.path.join(source_dir, "A001_C001.mov")
@@ -3915,7 +3949,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
                 conn.close()
 
     def test_query_analysis_index_reports_missing_index(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             root = resolve_output_root(
                 project_name="Example Project",
                 project_id="project-missing-index",
@@ -3942,7 +3976,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
         """
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "analysis")
             os.makedirs(source_dir)
@@ -3989,7 +4023,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertEqual(final["pending_clips"], 0)
 
     def test_batch_job_runner_declines_a_finished_job(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             created = create_batch_job(
                 project_name="Runner Project",
                 project_id="project-runner-empty",
@@ -4009,7 +4043,7 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
     def test_batch_job_slice_runs_and_builds_index(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg/ffprobe not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "analysis")
             os.makedirs(source_dir)
@@ -4071,8 +4105,245 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             self.assertEqual(index["counts"]["clips"], 2)
             self.assertGreaterEqual(search["result_count"], 1)
 
+    def test_batch_job_slice_reports_whisper_timeout_as_failed_clip(self):
+        """A wall-clock transcription timeout must not count as a succeeded clip."""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        timeout_payload = {
+            "success": False,
+            "status": "wall_clock_timeout",
+            "backend": "whisper_cli",
+            "reason": "wall-clock timeout after 90s",
+            "elapsed_ms": 90000,
+        }
+        with self._analysis_tmp() as tmp:
+            source_dir = os.path.join(tmp, "source")
+            analysis_dir = os.path.join(tmp, "analysis")
+            os.makedirs(source_dir)
+            source = os.path.join(source_dir, "job_timeout.mp4")
+            self._write_synthetic_media(source)
+            records = [{
+                "clip_id": "clip-timeout",
+                "clip_name": "job_timeout.mp4",
+                "file_path": source,
+                "media_id": "media-timeout",
+            }]
+            params = {
+                "analysis_root": analysis_dir,
+                "depth": "quick",
+                "transcription": {"enabled": True, "backend": "mock"},
+                "vision": {"enabled": False},
+            }
+            created = create_batch_job(
+                project_name="Example Project",
+                project_id="project-job-timeout",
+                records=records,
+                target={"type": "file_list"},
+                params=params,
+                name="Timeout batch",
+            )
+            self.assertTrue(created["success"])
+            job = created["job"]
+            captured = {}
+            real_execute_plan = execute_plan
+
+            def _capture_execute_plan(*args, **kwargs):
+                manifest = real_execute_plan(*args, **kwargs)
+                captured["manifest"] = manifest
+                return manifest
+
+            with unittest.mock.patch.object(
+                _media_analysis_module, "_transcribe", return_value=timeout_payload
+            ), unittest.mock.patch(
+                "src.utils.media_analysis_jobs.execute_plan",
+                side_effect=_capture_execute_plan,
+            ):
+                slice_result = run_batch_job_slice(job["project_root"], job["job_id"], max_clips=1)
+
+            self.assertIn("manifest", captured)
+            clip_result = (captured["manifest"].get("clips") or [{}])[0]
+            self.assertFalse(
+                clip_result.get("success"),
+                "transcription timeout must not mark clip_result.success True",
+            )
+            self.assertEqual((slice_result.get("processed") or [{}])[0].get("status"), "failed")
+            final = batch_job_status(job["project_root"], job["job_id"])
+            self.assertEqual(final["failed_clips"], 1)
+            self.assertEqual(final["succeeded_clips"], 0)
+            self.assertTrue(final.get("last_error"), "job last_error must be set on transcription timeout")
+            self.assertNotEqual(final["status"], "completed")
+
+    def test_declined_transcription_does_not_poison_cache_reuse(self):
+        """A skipped transcript is a missing layer only if a re-run could fix it.
+
+        Transcription is enabled by default and allow_model_download is not, so
+        a stock install writes a declined "skipped" transcript into every
+        report. Counting that as a missing layer made every cached report
+        reusable=False forever — full re-analysis on every call that could
+        never produce the transcript either.
+        """
+        from src.utils.media_analysis import _report_missing_layers
+
+        base_report = {"technical": {"ok": True}, "clip_analysis_markers": [{"m": 1}]}
+        declined = {
+            "success": False, "status": "skipped", "backend": "whisper_cli",
+            "reason": "Local transcription may download model files; set allow_model_download=true explicitly to run it.",
+        }
+        cases = [
+            # (name, cached transcript, transcription options, expect_missing)
+            ("declined skip, no opt-in: report is as complete as a re-run",
+             declined, {"enabled": True, "backend": "whisper_cli"}, False),
+            ("declined skip, opted in now: re-run would transcribe",
+             declined, {"enabled": True, "backend": "whisper_cli", "allow_model_download": True}, True),
+            ("declined skip, mock backend always attempts",
+             declined, {"enabled": True, "backend": "mock"}, True),
+            ("wall-clock timeout is a real attempt; retry may fix it",
+             {"success": False, "status": "wall_clock_timeout", "reason": "90s"},
+             {"enabled": True, "backend": "whisper_cli"}, True),
+            ("caps refusal is a real attempt",
+             {"success": False, "status": "caps_exhausted", "reason": "cap"},
+             {"enabled": True, "backend": "whisper_cli"}, True),
+            ("no transcript key at all (old report)",
+             None, {"enabled": True, "backend": "whisper_cli"}, True),
+            ("real transcript satisfies the layer",
+             {"success": True, "backend": "whisper_cli", "segments": [{"text": "hi"}]},
+             {"enabled": True, "backend": "whisper_cli", "allow_model_download": True}, False),
+            ("disabled-run cache, request still not opting in",
+             {"success": True, "status": "skipped", "reason": "transcription disabled"},
+             {"enabled": True, "backend": "whisper_cli"}, False),
+            ("disabled-run cache, request now opting in",
+             {"success": True, "status": "skipped", "reason": "transcription disabled"},
+             {"enabled": True, "backend": "whisper_cli", "allow_model_download": True}, True),
+            ("whisper_cpp never attempts (not_implemented), even opted in",
+             declined, {"enabled": True, "backend": "whisper_cpp", "allow_model_download": True}, False),
+            ("transcription disabled: never missing",
+             declined, {"enabled": False}, False),
+        ]
+        for name, transcript, transcription, expect_missing in cases:
+            with self.subTest(case=name):
+                report = dict(base_report)
+                if transcript is not None:
+                    report["transcription"] = transcript
+                missing = _report_missing_layers(report, "quick", {"transcription": transcription})
+                if expect_missing:
+                    self.assertIn("transcription", missing)
+                else:
+                    self.assertNotIn("transcription", missing)
+
+    def _run_single_clip_batch_with_transcript(self, tmp, payload):
+        """Run a one-clip batch whose _transcribe returns `payload`.
+
+        These tests mock what `_transcribe` *returns*, but the job still has to
+        be created first, and create_batch_job refuses a job whose enabled
+        transcription has no backend behind it
+        (`missing_required_capabilities`). So a machine with no Whisper backend
+        cannot reach the behaviour under test — including, awkwardly, the case
+        named for an unavailable backend, which is about how a *result* is
+        counted rather than how the job is gated.
+        """
+        if not _media_analysis_module.detect_capabilities().get(
+                "transcription", {}).get("available"):
+            self.skipTest("no local transcription backend installed")
+        source_dir = os.path.join(tmp, "source")
+        os.makedirs(source_dir)
+        source = os.path.join(source_dir, "job_transcript.mp4")
+        self._write_synthetic_media(source)
+        created = create_batch_job(
+            project_name="Example Project",
+            project_id="project-job-transcript",
+            records=[{
+                "clip_id": "clip-transcript",
+                "clip_name": "job_transcript.mp4",
+                "file_path": source,
+                "media_id": "media-transcript",
+            }],
+            target={"type": "file_list"},
+            params={
+                "analysis_root": os.path.join(tmp, "analysis"),
+                "depth": "quick",
+                "transcription": {"enabled": True},
+                "vision": {"enabled": False},
+            },
+            name="Transcript batch",
+        )
+        # Carry the payload into the message: a bare "False is not true" from a
+        # helper four call-frames deep says nothing about which precondition
+        # failed, and this one only runs where ffmpeg exists.
+        self.assertTrue(created["success"], created)
+        job = created["job"]
+        with unittest.mock.patch.object(
+            _media_analysis_module, "_transcribe", return_value=payload
+        ):
+            run_batch_job_slice(job["project_root"], job["job_id"], max_clips=1)
+        return batch_job_status(job["project_root"], job["job_id"])
+
+    def test_unavailable_transcription_backend_does_not_fail_the_clip(self):
+        """An install with no Whisper backend must not fail every batch clip.
+
+        Transcription is enabled by default and allow_model_download is off by
+        default, so _transcribe returns success False / status "skipped" on a
+        stock install. Counting that as a clip failure would fail every clip of
+        every batch for most users.
+        """
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        for reason, payload in (
+            ("no backend available", {
+                "success": False,
+                "status": "skipped",
+                "reason": "No local transcription backend available",
+            }),
+            ("model download not opted into", {
+                "success": False,
+                "status": "skipped",
+                "backend": "whisper_cli",
+                "reason": "Local transcription may download model files; set allow_model_download=true explicitly to run it.",
+            }),
+            ("backend not implemented", {
+                "success": False,
+                "status": "not_implemented",
+                "backend": "whisper_cpp",
+                "reason": "whisper_cpp execution needs per-install CLI validation before enabling.",
+            }),
+        ):
+            with self.subTest(reason=reason):
+                with self._analysis_tmp() as tmp:
+                    final = self._run_single_clip_batch_with_transcript(tmp, payload)
+                self.assertEqual(final["succeeded_clips"], 1)
+                self.assertEqual(final["failed_clips"], 0)
+                self.assertEqual(final["status"], "completed")
+                self.assertFalse(final.get("last_error"))
+
+    def test_transcription_backend_error_still_fails_the_clip(self):
+        """A backend that ran and broke is a real failure, status or not."""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        with self._analysis_tmp() as tmp:
+            final = self._run_single_clip_batch_with_transcript(tmp, {
+                "success": False,
+                "backend": "whisper_cli",
+                "error": "whisper exited 1",
+            })
+        self.assertEqual(final["failed_clips"], 1)
+        self.assertEqual(final["succeeded_clips"], 0)
+        self.assertTrue(final.get("last_error"))
+
+    def test_caps_refusal_still_fails_the_clip(self):
+        """A caps refusal is a deliberate stop the caller has to be told about."""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        with self._analysis_tmp() as tmp:
+            final = self._run_single_clip_batch_with_transcript(tmp, {
+                "success": False,
+                "status": "caps_exhausted",
+                "reason": "daily vision-token cap reached",
+            })
+        self.assertEqual(final["failed_clips"], 1)
+        self.assertEqual(final["succeeded_clips"], 0)
+        self.assertTrue(final.get("last_error"))
+
     def test_batch_job_cancel_and_resume(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._analysis_tmp() as tmp:
             source_dir = os.path.join(tmp, "source")
             analysis_dir = os.path.join(tmp, "analysis")
             os.makedirs(source_dir)
@@ -4095,6 +4366,88 @@ class MediaAnalysisPlanningTests(unittest.TestCase):
             resumed = resume_batch_job(job["project_root"], job["job_id"])
             self.assertEqual(resumed["status"], "queued")
             self.assertEqual(resumed["pending_clips"], 1)
+
+
+class CleanupArtifactsTests(unittest.TestCase):
+    """cleanup_artifacts(frames_only=False) deletes the whole analysis root, so it
+    has to let go of the cached timeline-brain connection on that root first."""
+
+    def _log_one_edit(self, project_root, run_id):
+        from src.utils import timeline_brain_db
+
+        with timeline_brain_db.transaction(project_root) as conn:
+            conn.execute(
+                "INSERT INTO brain_edits(analysis_run_id, edit_type, created_at)"
+                " VALUES (?, ?, ?)",
+                (run_id, "silence_ripple", "2026-01-01T00:00:00Z"),
+            )
+
+    def test_full_cleanup_releases_the_timeline_brain_connection(self):
+        from src.utils import timeline_brain_db
+
+        tmp = tempfile.mkdtemp(prefix="cleanup_artifacts_test_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # After the rmtree registration, so it runs first (LIFO): the test
+        # reopens the DB after cleanup, and Windows cannot remove an open file.
+        self.addCleanup(timeline_brain_db.close_all)
+        project_root = os.path.join(tmp, "project-analysis")
+        os.makedirs(project_root)
+        db_path = timeline_brain_db.db_path_for_project(project_root)
+        self._log_one_edit(project_root, "run-before-cleanup")
+        self.assertTrue(os.path.isfile(db_path))
+
+        result = cleanup_artifacts(project_root, frames_only=False)
+        self.assertTrue(result["success"], result)
+        # On Windows the still-open handle makes rmtree skip the DB file, and
+        # ignore_errors=True hides it: the root survives while we report it gone.
+        self.assertFalse(
+            os.path.isdir(project_root),
+            msg=f"analysis root still on disk after cleanup: {project_root}",
+        )
+
+        # And the cached handle must be dropped, or the next write for this root
+        # goes to the deleted file and never reaches disk.
+        self._log_one_edit(project_root, "run-after-cleanup")
+        self.assertTrue(os.path.isfile(db_path), msg=f"write went nowhere: {db_path}")
+        probe = sqlite3.connect(db_path)
+        try:
+            rows = probe.execute(
+                "SELECT analysis_run_id FROM brain_edits"
+            ).fetchall()
+        finally:
+            probe.close()
+        self.assertEqual([r[0] for r in rows], ["run-after-cleanup"])
+
+    def test_session_only_cleanup_releases_the_timeline_brain_connection(self):
+        """The same rule at the second site: a session-only run ingests reports
+        into <output_root>/_soul/timeline_brain.sqlite and then deletes that
+        root, so it has to drop the cached connection too. Each run gets a
+        fresh temp root, so a leak here accumulates across runs."""
+        from src.utils import timeline_brain_db
+
+        tmp = tempfile.mkdtemp(prefix="session_only_cleanup_test_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # After the rmtree registration, so it runs first (LIFO): the test
+        # reopens the DB after cleanup, and Windows cannot remove an open file.
+        self.addCleanup(timeline_brain_db.close_all)
+        output_root = os.path.join(tmp, "davinci-resolve-mcp-analysis-session-abc")
+        os.makedirs(output_root)
+        db_path = timeline_brain_db.db_path_for_project(output_root)
+        self._log_one_edit(output_root, "run-before-cleanup")
+        self.assertTrue(os.path.isfile(db_path))
+
+        manifest = {"clips": [], "artifacts_cleaned_up": False}
+        removed = _media_analysis_module._release_session_root(
+            manifest, output_root, output_root
+        )
+
+        self.assertTrue(removed, manifest)
+        self.assertFalse(
+            os.path.isdir(output_root),
+            msg=f"session root still on disk after cleanup: {output_root}",
+        )
+        self._log_one_edit(output_root, "run-after-cleanup")
+        self.assertTrue(os.path.isfile(db_path), msg=f"write went nowhere: {db_path}")
 
 
 class MediaAnalysisCoverageTests(unittest.TestCase):
@@ -4243,7 +4596,11 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
                 with_transcription=False,
             )
 
-            # Request requires transcription — report is incomplete
+            # Request requires transcription AND could produce it (model
+            # download opted in) — the transcript-less report is incomplete.
+            # An enabled request that could NOT run a backend would treat the
+            # report as complete instead; see
+            # test_declined_transcription_does_not_poison_cache_reuse.
             coverage = build_coverage_report(
                 project_name="Missing Layer Project",
                 project_id="v1",
@@ -4252,7 +4609,7 @@ class MediaAnalysisCoverageTests(unittest.TestCase):
                 params={
                     "analysis_root": analysis_root,
                     "depth": "standard",
-                    "transcription": {"enabled": True},
+                    "transcription": {"enabled": True, "allow_model_download": True},
                 },
                 capabilities=self._base_capabilities(),
             )
@@ -4689,7 +5046,7 @@ class PathExistenceProbeTests(unittest.TestCase):
     def test_fresh_probe_reports_real_and_missing_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             real = os.path.join(tmp, "a.mov")
-            open(real, "w").close()
+            open(real, "w", encoding="utf-8").close()
             missing = os.path.join(tmp, "gone.mov")
             result = self.dash._probe_paths_exist([real, missing, None, ""], probe=True)
         self.assertTrue(result[real])
@@ -4700,7 +5057,7 @@ class PathExistenceProbeTests(unittest.TestCase):
     def test_background_poll_reuses_cache_without_restating(self):
         with tempfile.TemporaryDirectory() as tmp:
             real = os.path.join(tmp, "a.mov")
-            open(real, "w").close()
+            open(real, "w", encoding="utf-8").close()
             # Warm the cache with a real probe, then delete the file.
             self.dash._probe_paths_exist([real], probe=True)
             os.remove(real)
@@ -4716,7 +5073,7 @@ class PathExistenceProbeTests(unittest.TestCase):
     def test_fresh_probe_restats_after_cache_cleared(self):
         with tempfile.TemporaryDirectory() as tmp:
             real = os.path.join(tmp, "a.mov")
-            open(real, "w").close()
+            open(real, "w", encoding="utf-8").close()
             self.dash._probe_paths_exist([real], probe=True)
             os.remove(real)
             self.dash._PATH_EXISTS_CACHE.clear()  # simulate TTL expiry
@@ -4772,7 +5129,7 @@ class InventoryCacheReuseTests(unittest.TestCase):
             entry = self._entry()
             self.assertEqual(self.dash._assemble_inventory_payload(tmp, entry)["counts"]["analyzed"], 0)
             os.makedirs(os.path.join(tmp, "clips", "a-key"))
-            with open(os.path.join(tmp, "clips", "a-key", "analysis.json"), "w") as fh:
+            with open(os.path.join(tmp, "clips", "a-key", "analysis.json"), "w", encoding="utf-8") as fh:
                 fh.write("{}")
             self.assertEqual(self.dash._assemble_inventory_payload(tmp, entry)["counts"]["analyzed"], 1)
 
@@ -4894,6 +5251,7 @@ class KillProcessTreeWindowsTests(unittest.TestCase):
             _kill_process_tree(12345)
         mock_run.assert_called_once_with(
             ["taskkill", "/F", "/T", "/PID", "12345"],
+            stdin=subprocess.DEVNULL,
             capture_output=True, check=False,
         )
 
@@ -5016,6 +5374,227 @@ class MediaAnalysisAsyncModeTests(unittest.TestCase):
             _media_analysis_async_mode({"prefer_handle": True, "dry_run": True}, dry_run_explicit=False),
             "queued",
         )
+
+
+class LoudnessParsingTests(unittest.TestCase):
+    """`_parse_loudness` must read the summary block, not whatever printed last.
+
+    `ebur128` emits a progress line per frame carrying its own `I:`, `LRA:` and peak
+    fields. A last-match-wins read over the whole stream is right only because the
+    summary happens to print last, and a measurement that is correct because of output
+    ordering is one ffmpeg change away from being quietly wrong — the numbers still
+    parse, they are just of a single frame instead of the programme.
+    """
+
+    SUMMARY = """
+[Parsed_ebur128_0 @ 0x1] t: 11.9  TARGET:-23 LUFS  M: -27.8 S: -27.8  I: -27.8 LUFS  LRA: 0.0 LU  TPK: -27.1 -27.1 dBFS
+[Parsed_ebur128_0 @ 0x1] Summary:
+
+  Integrated loudness:
+    I:         -19.4 LUFS
+    Threshold: -29.4 LUFS
+
+  Loudness range:
+    LRA:         3.7 LU
+
+  True peak:
+    Peak:      -2.5 dBFS
+"""
+
+    # The ordering change the scoping defends against: a progress line printed AFTER the
+    # summary. Scoping to the last `Summary:` alone does not exclude it, which is why the
+    # progress lines are also dropped by their `TARGET:` field.
+    TRAILING_PROGRESS = SUMMARY + (
+        "[Parsed_ebur128_0 @ 0x1] t: 12.0  TARGET:-23 LUFS  M: -40.0 S: -40.0  "
+        "I: -40.0 LUFS  LRA: 9.9 LU  TPK: -40.0 -40.0 dBFS\n"
+    )
+
+    def test_reads_the_summary_not_the_progress_lines(self):
+        parsed = _media_analysis_module._parse_loudness(self.SUMMARY)
+        self.assertEqual(parsed["integrated_lufs"], -19.4)
+        self.assertEqual(parsed["loudness_range_lu"], 3.7)
+        self.assertEqual(parsed["true_peak_dbtp"], -2.5)
+
+    def test_a_progress_line_after_the_summary_does_not_win(self):
+        parsed = _media_analysis_module._parse_loudness(self.TRAILING_PROGRESS)
+        self.assertEqual(parsed["integrated_lufs"], -19.4)
+        self.assertEqual(parsed["loudness_range_lu"], 3.7)
+        self.assertEqual(parsed["true_peak_dbtp"], -2.5)
+
+    def test_only_the_summary_block_is_read(self):
+        """The second half of the fix, pinned separately.
+
+        Dropping `TARGET:` lines removes the progress lines ffmpeg emits *today*. The
+        scoping enforces the broader invariant — nothing outside the summary block is a
+        measurement — which also covers an `I: ... LUFS` reaching stderr from anywhere
+        else. No current ffmpeg build produces the line below, so this is synthetic on
+        purpose: it tests the contract, not an observed format. Without the scoping it
+        reads -50.0 and reports a number that was never a programme measurement.
+        """
+        noise = self.SUMMARY + (
+            "[some_other_filter @ 0x3] I: -50.0 LUFS  LRA: 22.0 LU\n"
+        )
+        parsed = _media_analysis_module._parse_loudness(noise)
+        self.assertEqual(parsed["integrated_lufs"], -19.4)
+
+    def test_output_with_no_summary_yields_none_rather_than_a_frame_reading(self):
+        """No summary means no measurement. A progress line is not a fallback for one."""
+        progress_only = (
+            "[Parsed_ebur128_0 @ 0x1] t: 1.0  TARGET:-23 LUFS  M: -30.0 S: -30.0  "
+            "I: -30.0 LUFS  LRA: 1.0 LU  TPK: -30.0 -30.0 dBFS\n"
+        )
+        parsed = _media_analysis_module._parse_loudness(progress_only)
+        self.assertIsNone(parsed["integrated_lufs"])
+        self.assertIsNone(parsed["loudness_range_lu"])
+
+    def test_no_ebur128_output_at_all(self):
+        parsed = _media_analysis_module._parse_loudness("ffmpeg: no audio streams\n")
+        self.assertIsNone(parsed["integrated_lufs"])
+        self.assertIsNone(parsed["true_peak_dbtp"])
+
+    def test_matches_the_mix_plan_parser(self):
+        """Two parsers of one format; the duplication is only safe while they agree."""
+        from src.utils import mix_plan
+
+        for name, sample in (("summary", self.SUMMARY),
+                             ("trailing", self.TRAILING_PROGRESS)):
+            with self.subTest(sample=name):
+                theirs = mix_plan.parse_loudness(sample)
+                mine = _media_analysis_module._parse_loudness(sample)
+                for key in ("integrated_lufs", "loudness_range_lu", "true_peak_dbtp"):
+                    self.assertEqual(mine[key], theirs[key], f"{name}/{key}")
+
+
+
+class ReadthroughSinglePassTests(unittest.TestCase):
+    """`_readthrough_analysis` decodes the file once for all four whole-file filters.
+
+    It used to run loudness, scene scoring, black detection and silence detection as
+    four ffmpeg passes, each decoding the whole file (video included: `-af` does not
+    drop the video stream from a null output). The single pass must give exactly what
+    the four passes gave.
+    """
+
+    def test_runs_one_ffmpeg_for_the_four_filters(self):
+        calls = []
+
+        def fake_run(args, timeout=_media_analysis_module.COMMAND_TIMEOUT_SECONDS, env=None):
+            calls.append((args, timeout))
+            return 0, "", ""
+
+        with unittest.mock.patch.object(_media_analysis_module, "_run_command", fake_run):
+            result = _media_analysis_module._readthrough_analysis("/media/a.mov")
+
+        whole_file = [(args, timeout) for args, timeout in calls if "-frames:v" not in args]
+        self.assertEqual(len(whole_file), 1, calls)
+        args, timeout = whole_file[0]
+        video = args[args.index("-vf") + 1]
+        audio = args[args.index("-af") + 1]
+        self.assertIn(_media_analysis_module._SCENE_SCORE_FILTER, video)
+        self.assertIn(_media_analysis_module._BLACKDETECT_FILTER, video)
+        self.assertIn(_media_analysis_module._LOUDNESS_FILTER, audio)
+        self.assertIn(_media_analysis_module._SILENCEDETECT_FILTER, audio)
+        # The one run keeps the budget of the four it replaces.
+        self.assertEqual(timeout, 4 * _media_analysis_module.COMMAND_TIMEOUT_SECONDS)
+        for key in ("loudness", "scenes", "black_frames", "silence", "interlace"):
+            self.assertIn(key, result)
+
+    def test_matches_four_separate_passes_on_real_media(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        ma = _media_analysis_module
+        directory = tempfile.mkdtemp(prefix="readthrough_single_pass_")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        av = os.path.join(directory, "cuts.mp4")
+        # Two hard cuts with a black hold between them, and a muted span in the tone.
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=4",
+             "-f", "lavfi", "-i", "color=black:s=320x180:r=24:d=1",
+             "-f", "lavfi", "-i", "mandelbrot=s=320x180:r=24",
+             "-f", "lavfi", "-i", "sine=f=440:r=48000:d=9,volume=enable='between(t,2,4)':volume=0",
+             "-filter_complex",
+             "[2:v]trim=duration=4,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0,format=yuv420p[v]",
+             "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "veryfast",
+             "-c:a", "aac", av],
+            check=True, capture_output=True)
+        video_only = os.path.join(directory, "video_only.mp4")
+        audio_only = os.path.join(directory, "audio_only.wav")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", av, "-an", "-c", "copy", video_only],
+                       check=True, capture_output=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", av, "-vn", "-c:a", "pcm_s16le", audio_only],
+                       check=True, capture_output=True)
+
+        for path in (av, video_only, audio_only):
+            with self.subTest(path=os.path.basename(path)):
+                combined = ma._readthrough_analysis(path)
+                _, loud = ma._ffmpeg_stderr_filter(path, audio_filter=ma._LOUDNESS_FILTER)
+                _, scene = ma._ffmpeg_stderr_filter(path, video_filter=ma._SCENE_SCORE_FILTER)
+                _, black = ma._ffmpeg_stderr_filter(path, video_filter=ma._BLACKDETECT_FILTER)
+                _, silence = ma._ffmpeg_stderr_filter(path, audio_filter=ma._SILENCEDETECT_FILTER)
+                self.assertTrue(combined["scenes"]["success"])
+                self.assertEqual(combined["loudness"]["metrics"], ma._parse_loudness(loud))
+                self.assertEqual(
+                    [(i["time_seconds"], i["score"]) for i in combined["scenes"]["items"]],
+                    [(t, s) for t, s in ma._parse_scene_score_pairs(scene)
+                     if s > combined["scenes"]["threshold"]])
+                self.assertEqual(combined["scenes"]["threshold"],
+                                 ma._adaptive_scene_threshold(ma._parse_scene_score_pairs(scene))[0])
+                self.assertEqual(combined["black_frames"]["items"], ma._parse_blackdetect(black))
+                self.assertEqual(combined["silence"]["items"], ma._parse_silencedetect(silence))
+
+        # The fixture exercises every filter: two cuts, the black hold, the muted span.
+        full = ma._readthrough_analysis(av)
+        self.assertEqual(len(full["scenes"]["items"]), 2)
+        self.assertEqual(len(full["black_frames"]["items"]), 1)
+        self.assertEqual(len(full["silence"]["items"]), 1)
+        self.assertIsNotNone(full["loudness"]["metrics"]["integrated_lufs"])
+
+
+class MediaAnalysisPlanProjectRootTests(unittest.TestCase):
+    """plan["output_root"] is a mapping, not a path.
+
+    resolve_output_root() returns {"success", "base_root", "project_root", ...}.
+    str() on that mapping produces a dict repr — a non-empty string, so it
+    survives the `if wants_runner and job_id and project_root:` guard and is
+    handed to start_batch_job_runner as a directory name. The runner finds no
+    job store under it and reports {"started": False, "reason": "job_not_found"},
+    which sends the caller off to debug a job that exists and is fine.
+    """
+
+    def test_extracts_project_root_from_the_mapping(self):
+        created = {
+            "plan": {
+                "output_root": {
+                    "success": True,
+                    "base_root": "/analysis",
+                    "project_root": "/analysis/My_Project_abc123",
+                    "project_directory": "My_Project_abc123",
+                }
+            }
+        }
+        self.assertEqual(
+            _media_analysis_plan_project_root(created),
+            "/analysis/My_Project_abc123",
+        )
+
+    def test_does_not_return_a_dict_repr(self):
+        created = {"plan": {"output_root": {"project_root": "/analysis/P"}}}
+        root = _media_analysis_plan_project_root(created)
+        self.assertNotIn("{", root)
+        self.assertNotIn("project_root", root)
+
+    def test_accepts_a_plain_string_output_root(self):
+        created = {"plan": {"output_root": "/analysis/P"}}
+        self.assertEqual(_media_analysis_plan_project_root(created), "/analysis/P")
+
+    def test_missing_or_empty_yields_empty_string(self):
+        # Empty must stay falsy: it is what makes the runner guard decline
+        # instead of starting against a bogus path.
+        for created in ({}, {"plan": {}}, {"plan": {"output_root": {}}},
+                        {"plan": {"output_root": None}}):
+            self.assertEqual(_media_analysis_plan_project_root(created), "", created)
+
 
 
 if __name__ == "__main__":

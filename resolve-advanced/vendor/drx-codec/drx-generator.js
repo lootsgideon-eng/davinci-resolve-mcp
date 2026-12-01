@@ -34,7 +34,7 @@ try {
 } catch {
   ZstdCodec = null;
 }
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID: uuidv4 } = require('node:crypto');
 
 // Import shared DRX parameter library
 const drxParams = require('../drx-parameters');
@@ -222,6 +222,7 @@ const PARAM_IDS = {
  * Corrector Type IDs from shared library
  */
 const CORRECTOR_TYPES = drxParams.CORRECTOR_TYPES;
+const POWER_WINDOW_IDS = drxParams.POWER_WINDOWS;
 
 /**
  * Presence marker IDs from shared library
@@ -547,7 +548,7 @@ function buildHSLCurveParams(colorParams) {
  * @param {Object} options - Additional options (label, enabled, correctorTypes)
  */
 function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
-  const { label = '', enabled = true, nodeIndex = nodeId } = options;
+  const { label = '', enabled = true, nodeIndex = nodeId, resolveVersion } = options;
 
   // Build node header with fields in order: F1, F2, F4, F5, F6, F7?, F8
   // Native Resolve analysis shows: id(F1), index(F2), pos(F4,F5), label?(F6), F8=44
@@ -749,9 +750,11 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
     }
   }
   if (colorParams) {
-    const win = buildWindowParams(colorParams.window);
+    const win = buildWindowParams(colorParams.window, { resolveVersion });
     if (win.transform.length > 0) {
-      correctorBlocks.push(buildCorrectorBlock(CORRECTOR_TYPES.POWER_WINDOW, win.transform));
+      correctorBlocks.push(buildCorrectorBlock(win.transformType, win.transform));
+      // Resolve 21 also lists its window type in the node's corrector-type list.
+      if (win.transformType !== CORRECTOR_TYPES.POWER_WINDOW && presenceTypes.length > 0) presenceTypes.push(win.transformType);
     }
     if (win.softMask.length > 0) {
       // Linear-window softness mask (0x0870xxxx) lives under corrector type 3 in live data.
@@ -881,7 +884,7 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
 
   // Add compact presence list as F2 (raw byte array of type IDs)
   if (presenceTypes.length > 0) {
-    const presenceBytes = Buffer.from(presenceTypes);
+    const presenceBytes = Buffer.concat(presenceTypes.map(encodeVarint)); // varints: the R21 window type is > 127
     f9Parts.push(protoBytes(2, presenceBytes));
     debugLog('[DRX] Added F2 presence list:', presenceTypes);
   }
@@ -900,7 +903,12 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
   // OFX spec ({ofx:{pluginId, params, options?}}), emit the full OFX container instead
   // (params are self-describing name/value pairs on the wire — see extract-ofx-params).
   if (colorParams && colorParams.ofx && colorParams.ofx.pluginId) {
-    parts.push(buildOFXToolEntry(colorParams.ofx.pluginId, colorParams.ofx.params || {}, colorParams.ofx.options || {}));
+    const ofxOptions = { ...(colorParams.ofx.options || {}) };
+    if (options.clipVersionId && !ofxOptions.instanceKey) {
+      const ctx = ofxOptions.instanceId || 'OfxImageEffectContextFilter';
+      ofxOptions.instanceKey = `${ctx}_${options.clipVersionId}_${nodeId}`;
+    }
+    parts.push(buildOFXToolEntry(colorParams.ofx.pluginId, colorParams.ofx.params || {}, ofxOptions));
   } else {
     // Structure: F10 = {F1 = {F1=0xC0000001, F2={F2=2}}}
     const f10InnerInner = Buffer.concat([
@@ -916,6 +924,25 @@ function createNode(nodeId, xPos, yPos, colorParams = null, options = {}) {
   parts.push(protoVarint(12, timestamp));
 
   return protoBytes(7, Buffer.concat(parts));
+}
+
+/**
+ * Lum Mix value to write, or undefined to leave Resolve's default.
+ *
+ * Render-measured on Studio 21.0.4.5 (2026-10-19, 30p grey-128 clip): under the default Lum Mix
+ * (UI 100, stored 1.0) the lift/gamma/gain R/G/B channels are luminance-preserving, so gain
+ * R=G=B=1.6 rendered unchanged (127.59) and gain 1.6/1.0/0.7 rendered 190.5/114.1/76.0 (luma
+ * held). With Lum Mix 0 the same values render as per-channel multipliers (204.1 and
+ * 204.2/127.7/89.7), which is what Resolve itself writes for SetCDL. Masters and offset render
+ * the same either way.
+ *
+ * Opt-in: pass lumMixSlider (stored units; 0 is written, not dropped) for per-channel R/G/B
+ * moves. Defaulting every R/G/B move to Lum Mix 0 is NOT done: it would change the render of
+ * every existing caller and has only been measured on Studio 21.0.4.5.
+ */
+function resolveLumMix(colorParams) {
+  return typeof colorParams.lumMixSlider === 'number' && Number.isFinite(colorParams.lumMixSlider)
+    ? colorParams.lumMixSlider : undefined;
 }
 
 /**
@@ -1157,10 +1184,12 @@ function buildPrimaryCorrectorParams(colorParams) {
     paramEntries.push(createParameterEntry(PARAM_IDS.SHADOWS, colorParams.shadows));
   }
 
-  // Lum Mix slider (0.0-1.0, default 0)
-  if (colorParams.lumMixSlider !== undefined && colorParams.lumMixSlider !== 0) {
-    debugLog('[DRX] Adding lumMixSlider:', colorParams.lumMixSlider);
-    paramEntries.push(createParameterEntry(PARAM_IDS.LUM_MIX_SLIDER, colorParams.lumMixSlider));
+  // Lum Mix slider (0x8600000B, stored 0.0–1.0 = UI 0–100; Resolve's default is 1.0).
+  // See resolveLumMix: written only when the caller sets lumMixSlider.
+  const lumMix = resolveLumMix(colorParams);
+  if (lumMix !== undefined) {
+    debugLog('[DRX] Adding lumMixSlider:', lumMix);
+    paramEntries.push(createParameterEntry(PARAM_IDS.LUM_MIX_SLIDER, lumMix));
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1631,6 +1660,7 @@ function generateProtobuf(gradeParams, options = {}) {
     width = 1920,
     height = 1080,
     label = '',
+    resolveVersion,
   } = options;
 
   const timestamp = generateTimestamp();
@@ -1662,6 +1692,7 @@ function generateProtobuf(gradeParams, options = {}) {
       const node = createNode(nodeId, xPos, yPos, nodeConfig.params, {
         label: nodeConfig.label || `Node ${nodeId}`,
         enabled: nodeConfig.enabled !== false,
+        resolveVersion,
       });
       containerParts.push(node);
     });
@@ -1681,6 +1712,7 @@ function generateProtobuf(gradeParams, options = {}) {
     }
     const node = createNode(1, 500, 300, gradeParams, {
       label: label,
+      resolveVersion,
     });
     containerParts.push(node);
     // firstNodeId and lastNodeId both stay 1
@@ -1747,9 +1779,12 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
     baseNodeId: passedBaseNodeId,
     firstNodeId: passedFirstNodeId,
     lastNodeId: passedLastNodeId,
+    resolveVersion,
   } = metadata;
 
   const timestamp = generateTimestamp();
+  // The clip version DbId is also the key Resolve embeds in each OFX node's instance id.
+  const clipVersionId = require('node:crypto').randomUUID();
 
   // Determine node ID scheme
   let baseNodeId, firstNodeId, lastNodeId;
@@ -1798,6 +1833,8 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
         label: nodeConfig.label || `Node ${nodeIndex}`,
         enabled: nodeConfig.enabled !== false,
         nodeIndex: nodeIndex, // Pass separate index for F2 field
+        clipVersionId,
+        resolveVersion,
       }
     );
     containerParts.push(node);
@@ -1859,9 +1896,9 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
   const bodyHex = body.toString('hex');
 
   // Generate UUIDs
-  const { v4: uuidv4 } = require('uuid');
+  const { randomUUID: uuidv4 } = require('node:crypto');
   const stillId = uuidv4();
-  const clipVersionId = uuidv4();
+  // clipVersionId is generated before the nodes (it keys OFX instances).
 
   const now = new Date().toISOString().replace('Z', '');
 
@@ -1873,7 +1910,7 @@ async function generateMultiNodeDRX(nodes, connections, metadata = {}) {
  ${pTrackVerXml}`;
   } else {
     // Generate default pTrackVer body
-    const trackVersionId = require('uuid').v4();
+    const trackVersionId = require('node:crypto').randomUUID();
     const trackBodyHex = await generatePTrackVerBody(width, height);
     pTrackVerSection = `
  <pTrackVer>
@@ -1966,10 +2003,15 @@ async function generateDRX(gradeParams, metadata = {}) {
     sourceTimeline = 'Timeline 1',
     sourceTC = '00:00:00:00',
     recordTC = '01:00:00:00',
+    target = 'clip',
+    resolveVersion,
   } = metadata;
+  if (target !== 'clip' && target !== 'timeline') {
+    throw new Error(`target must be 'clip' or 'timeline', got ${JSON.stringify(target)}`);
+  }
 
   // Generate the body (pass label for single-node mode)
-  const body = await generateDRXBody(gradeParams, { width, height, label });
+  const body = await generateDRXBody(gradeParams, { width, height, label, resolveVersion });
   const bodyHex = body.toString('hex');
 
   // Generate UUIDs
@@ -1979,6 +2021,31 @@ async function generateDRX(gradeParams, metadata = {}) {
 
   // Current timestamp
   const now = new Date().toISOString().replace('Z', '');
+
+  // A timeline ApplyGradeFromDRX loads <pTrackVer> (VerType 1), not the clip
+  // grade in <pClipFullVer>. This path used to write no <pTrackVer> at all, so a
+  // timeline apply loaded nothing and replaced the timeline graph with an empty
+  // one (#318). target:'timeline' carries the grade in <pTrackVer> and marks the
+  // clip part uncorrected: the shape the #318 reporter applied successfully on
+  // Studio 21.1.1.10 (timeline graph 0 -> 1 node, no other graph changed).
+  const forTimeline = target === 'timeline';
+  const trackSection = forTimeline
+    ? `
+ <pTrackVer>
+  <ListMgt::LmVersion DbId="${uuidv4()}">
+   <FieldsBlob/>
+   <Name/>
+   <HasCorrection>true</HasCorrection>
+   <VerType>1</VerType>
+   <ImplVersion>1</ImplVersion>
+   <IncludedInRecording>true</IncludedInRecording>
+   <FlatPassEnabled>false</FlatPassEnabled>
+   <RGBAOutputEnabled>false</RGBAOutputEnabled>
+   <Body>${bodyHex}</Body>
+   <UseVersionClipProcParams>true</UseVersionClipProcParams>
+  </ListMgt::LmVersion>
+ </pTrackVer>`
+    : '';
 
   // Build DRX XML
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -2002,7 +2069,7 @@ async function generateDRX(gradeParams, metadata = {}) {
   <ListMgt::LmVersion DbId="${versionId}">
    <FieldsBlob/>
    <Name/>
-   <HasCorrection>true</HasCorrection>
+   <HasCorrection>${forTimeline ? 'false' : 'true'}</HasCorrection>
    <VerType>0</VerType>
    <ImplVersion>1</ImplVersion>
    <IncludedInRecording>true</IncludedInRecording>
@@ -2011,7 +2078,7 @@ async function generateDRX(gradeParams, metadata = {}) {
    <Body>${bodyHex}</Body>
    <UseVersionClipProcParams>true</UseVersionClipProcParams>
   </ListMgt::LmVersion>
- </pClipFullVer>
+ </pClipFullVer>${trackSection}
  <PrimaryCCMode>0</PrimaryCCMode>
 </Gallery::GyStill>
 `;
@@ -2206,6 +2273,8 @@ function parseAdjustments(adjustments) {
     // Highlights/Shadows sliders — direct values
     if (adjustments.highlights !== undefined) params.highlights = adjustments.highlights;
     if (adjustments.shadows !== undefined) params.shadows = adjustments.shadows;
+    // Lum Mix — 0-1 stored (UI 0-100 / 100); see resolveLumMix
+    if (adjustments.lumMixSlider !== undefined) params.lumMixSlider = adjustments.lumMixSlider;
     // Custom Curves
     if (adjustments.customCurves) params.customCurves = adjustments.customCurves;
     // HSL Curves
@@ -2766,8 +2835,8 @@ function buildLumaQualifierParams(lumaParams) {
  * @param {number} [windowParams.soft4=0] - Softness 4 (linear only)
  * @returns {Array} - Parameter entries for window corrector
  */
-function buildWindowParams(windowParams) {
-  const groups = { transform: [], softMask: [], gradient: [], shape: [] };
+function buildWindowParams(windowParams, { resolveVersion } = {}) {
+  const groups = { transform: [], transformType: CORRECTOR_TYPES.POWER_WINDOW, softMask: [], gradient: [], shape: [] };
   const paramEntries = groups.transform;
   const { POWER_WINDOWS } = drxParams;
 
@@ -2903,10 +2972,76 @@ function buildWindowParams(windowParams) {
     paramEntries.push(createParameterEntry(POWER_WINDOWS.SOFT_REF, w.soft1 * 16));
   }
 
+  if (isResolve21(resolveVersion) && !isVertexShape && paramEntries.length > 0) {
+    groups.transform = toResolve21WindowTransform(paramEntries);
+    groups.transformType = CORRECTOR_TYPE_WINDOW_R21;
+  }
+
   if (paramEntries.length > 0 || groups.softMask.length > 0) {
     debugLog('[DRX] Window params built:', paramEntries.length, '+', groups.softMask.length, isLinear ? '(linear: ct4 + ct3 mask)' : '(circle: ct4)');
   }
   return groups;
+}
+
+// Resolve 21 stores a circle/linear window transform as corrector type 0x10004 with the full
+// parameter set, not as corrector type 4 holding only the non-neutral parameters. The type 4
+// form loads into the Window palette on Resolve 21 but renders an empty mask, which also hides
+// the grade of the node. Order and neutral values follow what Resolve 21.0.4 exports for a
+// fresh circle window, as measured and pixel-verified by justhung69 in
+// https://github.com/justhung69/resolve-mcp (server/drx_r21.py, MIT, (c) 2026 Bùi Xuân Hưng).
+const CORRECTOR_TYPE_WINDOW_R21 = 0x10004;
+const R21_WINDOW_ORDER = [
+  [POWER_WINDOW_IDS.ROTATE, 0],
+  [POWER_WINDOW_IDS.ASPECT, 0],
+  [POWER_WINDOW_IDS.SOFT_REF, 0],
+  [POWER_WINDOW_IDS.SIZE, 1],
+  [POWER_WINDOW_IDS.PAN, 0],
+  [POWER_WINDOW_IDS.TILT, 0],
+];
+
+/** True when `resolveVersion` (a major number such as 21, or a string such as "21.0.4") is Resolve 21 or later. */
+function isResolve21(resolveVersion) {
+  return Number.parseInt(resolveVersion, 10) >= 21;
+}
+
+/** Read the parameter id out of an F3 parameter entry built by createParameterEntry. */
+function parameterEntryId(entry) {
+  let i = 1; // skip the F3 tag
+  while (entry[i++] & 0x80); // skip the entry length
+  i++; // skip the F1 tag
+  let id = 0;
+  let shift = 0;
+  let byte;
+  do {
+    byte = entry[i++];
+    id += (byte & 0x7f) * 2 ** shift;
+    shift += 7;
+  } while (byte & 0x80);
+  return id;
+}
+
+function toResolve21WindowTransform(entries) {
+  const byId = new Map(entries.map((entry) => [parameterEntryId(entry), entry]));
+  const take = (id) => {
+    const entry = byId.get(id);
+    byId.delete(id);
+    return entry;
+  };
+  const out = R21_WINDOW_ORDER.map(([id, neutral]) => take(id) || createParameterEntry(id, neutral));
+  take(POWER_WINDOW_IDS.WINDOW_TYPE);
+  const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const matrix = protoBytes(3, Buffer.concat([
+    protoVarint(1, POWER_WINDOW_IDS.TRACKING_BLOB),
+    protoBytes(2, protoBytes(10, Buffer.concat(identity.map((v, i) => protoFloat32(i + 1, v))))),
+  ]));
+  out.push(
+    createVarintParameterEntry(POWER_WINDOW_IDS.WINDOW_TYPE, 2),
+    createParameterEntry(POWER_WINDOW_IDS.REF_WIDTH, 288),
+    createParameterEntry(POWER_WINDOW_IDS.UNK_0E, 0),
+    createParameterEntry(POWER_WINDOW_IDS.UNK_0F, 0),
+    take(POWER_WINDOW_IDS.TRACKING_BLOB) || matrix,
+  );
+  return out.concat([...byId.values()]); // e.g. opacity, kept after the measured set
 }
 
 /**
@@ -3981,6 +4116,16 @@ function buildOFXToolEntry(pluginId, params, options = {}) {
   // plugin un-instantiated: node applies but the effect never engages — found live
   // 2026-07-03). Callers can still override for generator/transition contexts.
   const instanceId = options.instanceId || 'OfxImageEffectContextFilter';
+  // The tool-list instance entry (0xC000005E) is NOT the bare context name in native
+  // captures: Resolve writes "<context>_<clip-version DbId>_<node id>" there (e.g.
+  // "OfxImageEffectContextFilter_06aff833-..._5", Resolve Studio 21.0 CST capture),
+  // while the container's F3 keeps the bare context. With the bare name in both
+  // slots the node applies but the plugin's stored params do not bind, so it runs on
+  // defaults. generateMultiNodeDRX supplies the keyed form via options.instanceKey.
+  // Version scope: the unbound-params failure was reported on Studio 21.0.0.48
+  // (PR #267). On Studio 19.1.3.7 both forms bind: generated CSTs exported
+  // bit-identical 33-pt LUTs with the bare and the keyed id (measured 2026-09-23).
+  const instanceKey = options.instanceKey || instanceId;
 
   // Build F5 repeated param entries. Native containers always carry resolvefxVersion
   // and serialize params in name order — mirror both.
@@ -3993,6 +4138,11 @@ function buildOFXToolEntry(pluginId, params, options = {}) {
     if (typeof value === 'string') {
       const strBuf = Buffer.from(value, 'utf-8');
       valueBuf = protoBytes(5, strBuf);
+    } else if (typeof value === 'boolean') {
+      valueBuf = protoVarint(3, value ? 1 : 0);
+    } else if (value && typeof value === 'object' && Number.isInteger(value.int)) {
+      // Integer/choice params (e.g. CST doFwdOOTF) are varint F3 on the wire, not F2 doubles.
+      valueBuf = protoVarint(3, value.int);
     } else {
       valueBuf = protoFloat64(2, value);
     }
@@ -4023,10 +4173,10 @@ function buildOFXToolEntry(pluginId, params, options = {}) {
       protoVarint(1, ID_PLUGIN),
       protoBytes(2, protoBytes(5, Buffer.from(pluginId, 'utf-8'))),
     ])),
-    // Instance ID
+    // Instance ID (keyed form — see instanceKey above)
     protoBytes(1, Buffer.concat([
       protoVarint(1, ID_INSTANCE),
-      protoBytes(2, protoBytes(5, Buffer.from(instanceId, 'utf-8'))),
+      protoBytes(2, protoBytes(5, Buffer.from(instanceKey, 'utf-8'))),
     ])),
     // Enable flag (native captures carry 0 here for enabled plugins)
     protoBytes(1, Buffer.concat([

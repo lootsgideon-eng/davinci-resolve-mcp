@@ -24,7 +24,7 @@ When you add or change a ``submit``-tagged entry, regenerate the report
 (``venv/bin/python scripts/gen_api_limitations.py``) or the
 ``tests.test_api_limitations_doc`` drift guard fails.
 """
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 VERIFIED_ON = "DaVinci Resolve Studio 21.0.2"
 
@@ -116,6 +116,10 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "which does exactly that.",
         "tags": ["unreliable-return", "project", "flaky", "session-lock"],
         "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+        "reconfirmed": "2026-09-09: still true on 21.1.0.14. Delete with another "
+                       "project current returned False; CloseProject on the target "
+                       "then delete returned True, first attempt.",
     },
     {
         "symbol": "Project.SetSetting('timelinePlaybackFrameRate')",
@@ -404,6 +408,100 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "bug",
     },
     {
+        "symbol": "Fusion object dir() omits real methods (GetAttrs / SetAttrs)",
+        "object": "Fusion Tool / Composition",
+        "signature": "dir(tool) -> incomplete list",
+        "reality": "`dir()` on a live Fusion Tool returns 38 names — with "
+                   "'Composition' listed TWICE — and omits GetAttrs and "
+                   "SetAttrs, which are documented Fusion Tool methods that "
+                   "work perfectly when called. Measured on free 21.0.3.7 over "
+                   "the in-app bridge: invoking GetAttrs directly returned "
+                   "{TOOLS_Name: 'Blur1', TOOLS_RegID: 'Blur'} and SetAttrs "
+                   "renamed the tool. This matters because Resolve fabricates a "
+                   "callable for ANY attribute name, so `dir()` is the only "
+                   "evidence of absence that exists — which makes an omitted "
+                   "name unrecoverable by probing. Any capability detection "
+                   "built on dir()/hasattr will therefore report a real Fusion "
+                   "method as missing. Resolve's own API objects enumerate "
+                   "correctly — Timeline (60), TimelineItem (88) and "
+                   "Composition (92) — so the INCOMPLETE ENUMERATION is Fusion's "
+                   "alone. The fabrication is not: measured on Studio 19.1.3.7, "
+                   "`hasattr(timeline_item, \'TotallyMadeUpName\')` returns True, "
+                   "and so does hasattr for a method that genuinely does not "
+                   "exist (ApplyGradeFromStill), while dir() on the same object "
+                   "lists 84 real names and neither of those. So hasattr/getattr "
+                   "is worthless for absence on EVERY Resolve object, Fusion or "
+                   "not; what is special about Fusion Tools is that dir() is "
+                   "wrong there too, leaving no reliable probe at all.",
+        "recommended": "Never use hasattr/getattr to test whether ANY Resolve "
+                       "object has a method — it always says yes. Use dir() "
+                       "membership, and sanity-check the enumeration with a "
+                       "method you know exists before trusting an absence. For "
+                       "Fusion Tool objects not even dir() is authoritative: "
+                       "keep a curated set of documented Fusion "
+                       "methods that the enumeration omits, and identify a "
+                       "Fusion object positively (ConnectInput / FindMainInput "
+                       "/ GetControlPageNames on a Tool, AddTool / FindTool / "
+                       "GetToolList on a Composition) rather than relaxing the "
+                       "check globally, which would silently re-open capability "
+                       "detection on Resolve API objects.",
+        "tags": ["fusion", "introspection", "bridge", "free-edition"],
+        "submit": "bug",
+        "mitigation": ["_FUSION_UNENUMERATED_METHODS", "_FUSION_OBJECT_MARKERS"],
+    },
+    {
+        "symbol": "Composition.Lock (suppresses render invalidation for value writes)",
+        "object": "Composition (Fusion, via TimelineItem comps)",
+        "signature": "Lock() / Unlock()",
+        "reality": "A numeric tool.SetInput() performed between Comp.Lock() "
+                   "and Comp.Unlock(), when that write is the only thing the "
+                   "call does, is stored in the graph and reads back correctly "
+                   "from GetInput() but is NOT applied when the timeline is "
+                   "rendered. Measured live on Studio 19.1.3.7 (2026-08-21) "
+                   "with MediaIn -> Blur(XBlurSize 20) -> MediaOut on a "
+                   "media-backed clip: written under the lock the delivered "
+                   "H.264 render is bit-identical to the no-comp baseline "
+                   "(ffmpeg PSNR inf); the identical write with the lock "
+                   "removed renders at PSNR 24.38 dB and the file shrinks "
+                   "2.0 MB -> 727 KB, as a blur should. The variable was "
+                   "isolated against the comp handle (AddFusionComp, "
+                   "GetFusionCompByIndex and GetFusionCompByName all render), "
+                   "the node name, and the write form (attribute assignment "
+                   "and SetInput both render unlocked). STRUCTURAL edits are "
+                   "unaffected: AddTool and ConnectInput inside a lock render "
+                   "normally, so the lock is not broadly unsafe — it "
+                   "suppresses the parameter-change invalidation that a value "
+                   "write depends on. Lock() is widely recommended for "
+                   "batching Fusion edits, which is how this reaches "
+                   "production code. MECHANISM (settled 2026-08-22). "
+                   "PRECONDITION: it only reproduces on a comp whose graph was "
+                   "BUILT through lock-wrapped AddTool/ConnectInput; the same "
+                   "locked write against a graph wired by plain attribute "
+                   "assignment renders normally. TRIGGER: the locked write is "
+                   "lost when it is the FIRST value write to that comp since "
+                   "the build. PRIMING: any unlocked value write anywhere in "
+                   "the comp clears the condition permanently — even writing a "
+                   "DEFAULT value to an unrelated tool — and so does "
+                   "StartUndo/EndUndo around the write. A structural "
+                   "ConnectInput inside the same lock does NOT clear it, and "
+                   "neither does a GetInput readback. Priming makes false "
+                   "negatives easy: a test that sets anything up with a plain "
+                   "SetInput before the call under test will pass even with the "
+                   "bug present.",
+        "recommended": "Never hold a comp lock across a value write. Lock only "
+                       "structural work (AddTool/ConnectInput) and set inputs "
+                       "outside it. Because every readback the API offers "
+                       "agrees with the value that was written, this failure "
+                       "is invisible without a render — prove Fusion "
+                       "parameter changes with a delivered frame or "
+                       "gallery_stills grab_and_export, never with GetInput.",
+        "tags": ["fusion", "silent-failure", "render", "readback"],
+        "submit": "bug",
+        "mitigation": ["_FUSION_VALUE_WRITE_NOTE",
+                       "tests/live_fusion_value_write_validation.py",
+                       "tests/test_fusion_value_write_lock.py"],
+    },
+    {
         "symbol": "TimelineItem.AddFusionComp / LoadFusionCompByName",
         "object": "TimelineItem (media-backed clip)",
         "reality": "A Fusion composition created on a media clip through the API "
@@ -434,7 +532,39 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "either. Contrast InsertFusionTitleIntoTimeline, whose comp "
                    "DOES render — text set via SetInput('StyledText') appears in "
                    "the output — so this is specific to comps attached to "
-                   "media-backed clips, not to Fusion through the API generally.",
+                   "media-backed clips, not to Fusion through the API generally. "
+                   "REPRODUCED 2026-08-21 on Studio 19.1.3.7: a rooted "
+                   "MediaIn -> Blur -> MediaOut comp built entirely through "
+                   "the API renders (PSNR 24.38 dB vs the no-comp baseline), "
+                   "so the 2026-08-02 correction stands. Note that an "
+                   "important share of 'the comp was ignored' readings are "
+                   "NOT this entry at all but the Composition.Lock bug above "
+                   "— a parameter written under a comp lock reads back "
+                   "correctly and never reaches the render, which looks "
+                   "identical from the API side. That is what an independent "
+                   "2026-08-20 report on Studio 21.0.4.5 was measuring: a "
+                   "wired MediaIn -> Blur -> MediaOut comp, and a Transform "
+                   "variant, both delivered renders bit-identical to the "
+                   "no-comp baseline (PSNR inf) when built and set through "
+                   "this server. It was read at the time as a version "
+                   "regression (19.1.3.7 honours a wired comp, 21.0.4.5 does "
+                   "not); with the lock bug identified, the simpler reading is "
+                   "that the same defect reproduces on 21.0.4.5 — and since "
+                   "the lock bug has only been isolated on 19.1.3.7, that "
+                   "report is the only evidence it is not build-specific. "
+                   "SETTLED 2026-08-22 on DaVinci Resolve 21.0.3.7 (free "
+                   "edition, driven through the in-app bridge): the same wired "
+                   "MediaIn -> Blur(XBlurSize 20) -> MediaOut comp, with the "
+                   "value written through this server's fixed set_input, "
+                   "RENDERS - PSNR 24.38 dB vs the no-comp baseline and the "
+                   "file shrinking 2,017,973 -> 727,261 bytes, the same figure "
+                   "measured on 19.1.3.7 from the same source. So the "
+                   "'renders on 19.1.3.7, ignored on 21' split was the "
+                   "Composition.Lock bug on both sides, not a version "
+                   "regression, and 'a wired comp renders' now holds across "
+                   "both Resolve generations tested. The 21 confirmation is a "
+                   "free-edition 21.0.3.7 rather than the Studio 21.0.4.5 the "
+                   "original report used; no Studio 21 was available to test.",
         "recommended": "Wire the graph so MediaOut descends from MediaIn — that "
                        "is the difference between a comp that renders and one "
                        "that is silently bypassed, and it is what made this look "
@@ -448,8 +578,16 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "chosen from the API (see the Track Selector entry), so "
                        "overlaying onto an existing clip's track is not currently "
                        "reachable end-to-end. Building the comp in the Fusion page "
-                       "UI works; only the API-created comp is ignored.",
-        "tags": ["fusion", "silent-failure", "render"],
+                       "UI works; only the API-created comp is ignored. "
+                       "Never claim a Fusion effect from comp readback alone — "
+                       "prove it with a rendered frame (gallery_stills "
+                       "grab_and_export before/after, or a delivered render). On "
+                       "setups where even the wired comp does not render (see the "
+                       "2026-08-20 measurement), treat per-item Fusion effects as "
+                       "HITL (a human builds or activates the comp in the UI) and "
+                       "bake stills motion with ffmpeg when unattended output is "
+                       "required.",
+        "tags": ["fusion", "silent-failure", "render", "readback", "hitl"],
         "submit": "bug",
     },
     {
@@ -567,9 +705,22 @@ API_TRUTH: List[Dict[str, Any]] = [
         "object": "MediaPoolItem",
         "reality": "Returns a PREVIEW of the transcription that ends in an "
                    "ellipsis when the full transcript is longer than the property "
-                   "exposes.",
-        "recommended": "Treat a trailing ellipsis as truncation (see "
-                       "media_pool_item get_transcription's `truncated` flag).",
+                   "exposes. Reported still true on Studio 21.1.0.14 by @billcarroll (PR #197; not "
+                   "reproduced here, no 21.1 install) — the property is not "
+                   "the fix. 21.1 adds a SEPARATE method that is not truncated: "
+                   "MediaPoolItem.GetTranscription(useNestedClipTranscription=False) "
+                   "-> {language, segments[{start, end, text, speaker, words[{start, "
+                   "end, text}]}]}, with timecode strings rather than frame numbers. "
+                   "The contributor measured it on a live 21.1.0.14 against an already-transcribed "
+                   "interview clip: 1550 segments, per-word start/end timecodes, a "
+                   "populated `speaker` field, and '(...)' as Resolve's own silence "
+                   "marker. Note the transcript is of the SOURCE clip, so timeline "
+                   "positions must be mapped through GetStart()/GetSourceStartFrame() "
+                   "on the timeline item.",
+        "recommended": "On 21.1+, call MediaPoolItem.GetTranscription() instead of "
+                       "reading the property. On 21.0.x and earlier, treat a "
+                       "trailing ellipsis as truncation (see media_pool_item "
+                       "get_transcription's `truncated` flag).",
         "tags": ["transcription", "truncation"],
         "submit": "bug",
     },
@@ -733,18 +884,80 @@ API_TRUTH: List[Dict[str, Any]] = [
     {
         "symbol": "Native multicam clip creation",
         "object": "MediaPool",
-        "reality": "There is no method to create a native multicam clip from a set "
-                   "of angles. Angles can be stacked onto tracks programmatically, "
-                   "but the multicam-clip conversion is a UI-only step.",
-        "recommended": "Prepare a stacked timeline (media_pool setup_multicam_timeline) "
-                       "and finish the multicam-clip conversion in the Resolve UI.",
-        "tags": ["missing-method", "media-pool", "multicam"],
-        "submit": "missing",
+        "reality": "WITHDRAWN on the strength of a contributor's probe of Studio 21.1.0.14 "
+                   "(@billcarroll, PR #197, 2026-09-08; not reproduced here, no 21.1 "
+                   "install): Resolve 21.1 adds "
+                   "MediaPool.CreateMulticamClip(clips, multicamOptions) -> "
+                   "list[MediaPoolItem], plus TimelineItem.FlattenMulticam, "
+                   "TimelineItem.PerformMulticamSmartSwitch and "
+                   "Timeline.AutoAlignClips. Measured by attribute probe on a live "
+                   "21.1.0.14: each of those four resolves to a "
+                   "<BlackmagicFusion.PyFunctionCall object>, not None — the same "
+                   "discriminator that distinguishes a real method from an absent "
+                   "one elsewhere in this registry. That original probe did not "
+                   "invoke the methods. UPDATE: contributor-validated by "
+                   "@legionsound on Studio 21.1.0.14, macOS, 2026-09-09; not "
+                   "reproduced by the maintainer on 19.1.3.7. Both community "
+                   "interfaces created a Multicam from synthetic red/blue clips "
+                   "and flattened it with COPY_GRADE. Four complete decoded "
+                   "144-frame renders were identical before/after flattening "
+                   "and across interfaces; media type changed Multicam to Video "
+                   "without changing the selected clip span. This verifies the "
+                   "native-selected angle in an ungraded fixture, not angle "
+                   "ordering, grade transfer, audio sync or Smart Switch. See "
+                   "resolve211-multicam.md for exact limits. HISTORICAL, still "
+                   "true of 21.0.x and "
+                   "earlier: there was no method to create a native multicam clip "
+                   "from a set of angles; angles could be stacked onto tracks "
+                   "programmatically but the multicam-clip conversion was a UI-only "
+                   "step. Falsified further (either direction) by a session that "
+                   "actually calls CreateMulticamClip on a scratch project.",
+        "recommended": "On 21.1+, call MediaPool.CreateMulticamClip. On 21.0.x and "
+                       "earlier, prepare a stacked timeline (media_pool "
+                       "setup_multicam_timeline) and finish the multicam-clip "
+                       "conversion in the Resolve UI.",
+        "tags": ["media-pool", "multicam", "fixed-in-21.1"],
     },
     {
         "symbol": "Transition create / copy / clone",
         "object": "Timeline / TimelineItem",
-        "reality": "There is no method to ADD or CLONE an edit transition — no "
+        "reality": "CREATION IS FIXED IN 21.1, READBACK IS NOT. Reported by @billcarroll "
+                   "(PR #197) from an attribute probe on Studio 21.1.0.14 (2026-09-08; "
+                   "not reproduced here, no 21.1 install): "
+                   "TimelineItem.AddTransition resolves to a "
+                   "<BlackmagicFusion.PyFunctionCall object>, not None. Its stub "
+                   "signature is AddTransition(transitionOptions) -> TimelineItem | "
+                   "None, where transitionOptions carries type (e.g. 'Cross "
+                   "Dissolve'), category ('simple'|'fusion'|'ofx'|'audio'), position "
+                   "('start'|'end'), alignment ('left'|'center'|'right') and an "
+                   "optional duration in frames. That original probe did not invoke "
+                   "the method. UPDATE, contributor-validated by @legionsound on "
+                   "Studio 21.1.0.14, macOS, 2026-09-09 (not reproduced by the "
+                   "maintainer on 19.1.3.7): a synthetic red/blue pair with handles "
+                   "accepted a 24-frame centered Cross Dissolve. GetStart/End "
+                   "returned 59/83 around cut 71, GetDuration returned 24, and "
+                   "source clip spans were unchanged. Both community interfaces "
+                   "rendered identical 142-frame movies with a progressive "
+                   "red-to-blue blend. With zero handles the native call returned "
+                   "None. This validates that fixture, not other effects, audio "
+                   "transitions or alignments. See resolve211-native-transitions.md. "
+                   "DURATION IS OPTIONAL AND AN EXPLICIT NULL IS NOT A SPECIAL CASE, "
+                   "measured by @legionsound on Studio 21.1.0.14 (2026-09-09) on "
+                   "fresh timelines with the same handled red/blue fixture: omitting "
+                   "the duration key and passing duration=None behaved IDENTICALLY, "
+                   "both creating a transition at GetDuration()==8 spanning 67-75 "
+                   "around a cut at 71. So a wrapper must NOT strip an explicit null "
+                   "to work around a refusal — there is no refusal to work around. "
+                   "The 8 frames is what that build chose for that fixture, NOT a "
+                   "documented default; this was creation and readback only, not "
+                   "rendered. "
+                   "WHAT REMAINS MISSING ON 21.1: reading a "
+                   "transition back. There is still no accessor for an existing "
+                   "transition's type, alignment or duration beyond its name string "
+                   "and frame range, and no clone verb — alignment and duration are "
+                   "write-only arguments to AddTransition. The pre-21.1 statement, "
+                   "kept as the historical record: there was no method to ADD or "
+                   "CLONE an edit transition — no "
                    "AddTransition/CreateTransition/AddVideoTransition on Timeline "
                    "or TimelineItem (dir(), 21.0.4.5). CORRECTION, measured on "
                    "Studio 21.0.4.5 (2026-08-12): this entry previously said "
@@ -764,10 +977,24 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "a transition item and a clip item is GetProperty(): a "
                    "transition returns an EMPTY dict where a video clip returns 26 "
                    "transform keys; it also has no MediaPoolItem and no Fusion "
-                   "comp. WHAT IS GENUINELY MISSING: creation, cloning, and any "
+                   "comp. WHAT IS GENUINELY MISSING (pre-21.1: creation too; on "
+                   "21.1+ read the paragraph above): cloning, and any "
                    "type/alignment/parameter detail — the transition's kind is "
                    "knowable ONLY from its name string, and there is no way to "
-                   "read its alignment (centered/start/end) or edit its duration.",
+                   "read its alignment (centered/start/end) or edit its duration. "
+                   "AUDIO NUANCE (measured 2026-09-01 on 19.1.3.7, E113): an "
+                   "audio cross-fade enumerates in GetItemListInTrack('audio', n) "
+                   "with an EMPTY GetName() (24 frames, centered on the cut, "
+                   "between the two clips) — so on audio lanes even the kind is "
+                   "not readable from the name. The discriminator that holds for "
+                   "BOTH: GetMediaPoolItem() is None AND GetProperty() is empty — "
+                   "BUT a Solid Color generator AND a subtitle item read the same "
+                   "way (GetProperty() None, no MediaPoolItem; measured E115), so "
+                   "that pair only separates clips from non-clips. What separates "
+                   "a transition from a generator is GEOMETRY: a transition "
+                   "straddles a cut (one neighbour ends inside its span, another "
+                   "starts inside it) while a generator owns its span. "
+                   "timeline.get_items reports `kind` on that basis.",
         "recommended": "Automated QC of existing transitions IS possible and is "
                        "the main practical need — enumerate GetItemListInTrack, "
                        "treat any item whose GetProperty() is empty and whose "
@@ -778,7 +1005,9 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "server's drp place_transition writes a cross dissolve at an "
                        "abutting cut ({track, atFrame, durationFrames}) and it "
                        "round-trips into Resolve 21.0.4.5 reading back at the "
-                       "expected centered range.",
+                       "expected centered range. On 21.1+ prefer "
+                       "TimelineItem.AddTransition, which takes the type, category, "
+                       "edge, alignment and duration directly.",
         "tags": ["missing-method", "timeline", "transition"],
         "submit": "missing",
     },
@@ -1312,6 +1541,31 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "bug",
     },
     {
+        "symbol": "SetRenderSettings MarkIn/MarkOut below the timeline start are clamped, not refused",
+        "object": "Project / Timeline",
+        "reality": "SetRenderSettings takes MarkIn/MarkOut as ABSOLUTE record "
+                   "frames, and a value below the timeline's start frame is "
+                   "silently clamped to the start: measured on Studio 19.1.3.7 "
+                   "(2026-09-08) on an 86400-start timeline, MarkIn=MarkOut=86420 "
+                   "rendered timeline frame 20 and MarkIn=MarkOut=20 rendered "
+                   "frame 0 — one frame, True from SetRenderSettings, no error "
+                   "anywhere. The trap is that Timeline.GetMarkInOut reports the "
+                   "user's marks RELATIVE to the timeline start (Blackmagic's own "
+                   "README example is {'in': 0, 'out': 134}; the 21.1 stub says "
+                   "'record frame relative to timeline start'), so feeding its "
+                   "output straight into SetRenderSettings renders the wrong range "
+                   "with every readback agreeing. SetMarkInOut itself stores "
+                   "whatever number it is given (10 reads back 10, 86410 reads "
+                   "back 86410), so a script-written range can be in either space.",
+        "recommended": "Offset GetMarkInOut values by Timeline.GetStartFrame() before "
+                       "passing them to SetRenderSettings when they fall below the "
+                       "start frame (timeline_frame capture does this when it puts "
+                       "a user's range back). Verify a render range from the "
+                       "delivered frames, never from the settings call's return.",
+        "tags": ["render", "silent-failure", "frame-space", "mark-range"],
+        "submit": "bug",
+    },
+    {
         "symbol": "SetRenderSettings ExportSubtitle / SubtitleFormat had no observable effect",
         "object": "Project (render settings)",
         "reality": "Queuing a render with {'ExportSubtitle': True, "
@@ -1412,18 +1666,30 @@ API_TRUTH: List[Dict[str, Any]] = [
     {
         "symbol": "Per-subtitle text content and timing editing",
         "object": "TimelineItem (subtitle track)",
-        "reality": "TimelineItem on a subtitle track exposes only 21 standard "
-                   "transform/composite properties (Pan, Tilt, ZoomX, Opacity, "
-                   "Crop, etc.). There are no methods to get or set subtitle "
-                   "text (GetText/SetText), start time, end time, or duration "
-                   "for individual subtitle items. Subtitles created via "
-                   "CreateSubtitlesFromAudio or imported via the Resolve UI "
-                   "cannot have their content or timing read or modified "
-                   "programmatically. Verified via dir() and GetProperty() on "
-                   "Resolve 21.0.0.48.",
-        "recommended": "No workaround exists — subtitle text and timing are "
-                       "completely inaccessible from the scripting API. Must "
-                       "be edited in the Resolve UI.",
+        "reality": "GetName, GetStart and GetEnd read caption names and bounds, "
+                   "and Timeline.DeleteClips can delete captions. There are no "
+                   "public methods to set caption text or per-word timings. "
+                   "Read-only live probe on Studio 21.1.0.17 (Windows, 2026-10-02): "
+                   "GetType=generator, GetProperty returned an empty dict, "
+                   "GetFusionCompCount=0, and dir() exposed no caption/text "
+                   "methods; the supplied reproduction also reports false "
+                   "GetProperty/SetProperty results. A subtitle SetProperty "
+                   "request must be refused before timeline auto-archiving. "
+                   "In the supplied 21.1 reproduction, UI text edits leave Name "
+                   "stale and move original AI words/times to protobuf f18/19/20; "
+                   "current f14/15/16 may contain invalid intervals. Whether "
+                   "a later save re-times them is not established here.",
+        "recommended": "Use advanced project_db list_captions / write_captions / "
+                       "check_captions on a local SQLite project with Resolve "
+                       "fully quit. Current text comes from f14, not stale Name. "
+                       "f15/16 and f19/20 use 60 ticks/sec; f21 is the original "
+                       "caption frame anchor. The tool returns timeline-frame "
+                       "times rebased to the item's current Start. Writes need "
+                       "explicit word times, preserve unknown fields, reject "
+                       "gaps/zero durations and re-index Items atomically, with "
+                       "backup and readback. This is an unsupported DB workaround; "
+                       "render/reopen validation of the implementation remains "
+                       "required before release.",
         "tags": ["missing-method", "subtitle", "text", "timing"],
         "submit": "missing",
     },
@@ -1433,8 +1699,8 @@ API_TRUTH: List[Dict[str, Any]] = [
         "reality": "There is no API method to set or query subtitle font "
                    "family, font size, text color, background color, outline, "
                    "shadow, position, alignment, or to apply/query subtitle "
-                   "style presets. TimelineItem.GetProperty() on subtitle "
-                   "items returns only transform/composite keys. "
+                   "style presets. Older probes returned only transform/composite "
+                   "keys; a read-only Studio 21.1.0.17 probe returned an empty dict. "
                    "Timeline.GetSetting() and Project.GetSetting() return "
                    "None for all probed subtitle-style keys (e.g. "
                    "'subtitleFontName', 'subtitleFontSize', "
@@ -1459,7 +1725,26 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "blob (a freshly added subtitle track has none until it "
                        "is styled once in the UI). Burn-in overlays via Fusion "
                        "titles remain a visual alternative but do not produce "
-                       "subtitle tracks.",
+                       "subtitle tracks. Animated Word Highlight is DIFFERENT: "
+                       "list_subtitle_styles may report styled:false while an "
+                       "animation is present. Sm2TiItem_Sm2TiTrack links a "
+                       "Sm2TiVideoClip holder via FusionCompHolderItems to a "
+                       "Sm2TiCompositionTable. The supplied Studio 21.1.0.17 "
+                       "reproduction verified cloning these three rows; local "
+                       "read-only inspection corroborated the format. Use "
+                       "list_subtitle_presets / copy_subtitle_preset, or "
+                       "set_subtitle_preset for named Word Highlight inputs "
+                       "inside the nested zlib tool section. These new actions "
+                       "check that Resolve is fully quit BEFORE database writing. "
+                       "For live Word Highlight effects instead use timeline_ai "
+                       "set_subtitle_preset: native DRT export, patch the exported "
+                       "holder, and native import as a recoverable timeline revision. "
+                       "On Studio 21.1.0.17/Windows (2026-10-08), colour, size and "
+                       "position changed visibly without quitting Resolve; clip/caption "
+                       "bounds and media IDs matched the original. This does not add a "
+                       "native subtitle setter or establish other effects/builds. "
+                       "Holder Duration is preserved; its rendering semantics "
+                       "and per-caption preset layouts remain unverified.",
         "tags": ["missing-method", "subtitle", "style", "preset"],
         "submit": "missing",
     },
@@ -1472,15 +1757,211 @@ API_TRUTH: List[Dict[str, Any]] = [
                    "provider (e.g. whisper-cli, Google Speech, AWS Transcribe). "
                    "The language selection via resolve.AUTO_CAPTION_LANGUAGE_* "
                    "is the only customization; the engine itself cannot be "
-                   "changed. Furthermore, there is no API method to import an "
-                   "SRT file into a subtitle track programmatically — "
-                   "File -> Import -> Subtitle is UI-only.",
-        "recommended": "No workaround exists for provider selection or SRT "
-                       "import. External transcripts must be converted to SRT "
-                       "and imported through the Resolve UI.",
+                   "changed. There is no dedicated subtitle import method. "
+                   "MediaPool.ImportMedia(srt) + AppendToTimeline was reported "
+                   "working on Studio 21.0.4.5 (issue #169). On Studio 21.1.2.10 "
+                   "the clipInfo form of that append aborts Resolve and the plain "
+                   "form places nothing, and the same abort was reported on free "
+                   "21.0.3.7 (issue #335). Whether either route carries word "
+                   "timing for animated presets has not been verified; SRT "
+                   "contains only cue timing.",
+        "recommended": "Use Resolve's engine for CreateSubtitlesFromAudio. "
+                       "For external SRT on 21.0 and newer, import through the UI. "
+                       "clipInfo append of a subtitle item is refused on 21.0+ "
+                       "(see MediaPool.AppendToTimeline subtitle clipInfo). "
+                       "Use project_db write_captions for explicit word timings "
+                       "with Resolve fully quit; do not assume SRT supplies them.",
         "tags": ["missing-method", "subtitle", "transcription",
                  "speech-recognition", "asr"],
         "submit": "missing",
+    },
+    {
+        "symbol": "MediaPool.AppendToTimeline (subtitle clipInfo)",
+        "object": "MediaPool",
+        "signature": "([{clipInfo}]) -> [TimelineItem]",
+        "reality": "On Studio 21.1.2.10 (Windows), AppendToTimeline with a "
+                   "clipInfo dict for an imported SRT MediaPoolItem (Type "
+                   "Subtitle) aborts Resolve: assertion at Sm2MpObject.cpp:546, "
+                   "reproduced 2/2. The call hangs, then the process is gone. "
+                   "The plain list form AppendToTimeline([item]) does not crash "
+                   "and places nothing. The same abort was reported on free "
+                   "21.0.3.7 (macOS), once with media_type and once without. "
+                   "ImportMedia(srt) + AppendToTimeline was reported working on "
+                   "Studio 21.0.4.5 (issue #169). Which clipInfo field triggers "
+                   "the abort was not isolated. 21.0.0 through 21.0.2, 21.0.4, "
+                   "21.1.0, and 21.1.1 were not measured.",
+        "recommended": "media_pool append_to_timeline, the granular "
+                       "append_to_timeline, and the other clipInfo builders "
+                       "refuse a Type=Subtitle item on Resolve 21.0 and above, "
+                       "and when the connected version cannot be read, with "
+                       "SUBTITLE_APPEND_CRASH, before AppendToTimeline is called. "
+                       "On a build older than 21.0 the call is still forwarded. "
+                       "Import the SRT through the UI.",
+        "tags": ["crash", "subtitle", "timeline", "silent-failure"],
+        "submit": "bug",
+        "issue": 335,
+        "mitigation": ["subtitle_append_guard"],
+        "verified_on": "Reported on Studio 21.1.2.10 (Windows) and free 21.0.3.7 (macOS); not re-measured here",
+    },
+    {
+        "symbol": "Timeline.DeleteGaps",
+        "object": "Timeline",
+        "signature": "() -> bool",
+        "reality": "WITHDRAWN. The first report — DeleteGaps() returned True "
+                   "and left clip starts at 0/200/400 unchanged — was measured "
+                   "on a timeline whose clips sat before StartFrame 86400, so "
+                   "StartFrame and EndFrame were both 86400. Re-measured by "
+                   "the reporter on Studio 21.1.2.10 with recordFrame anchored "
+                   "at 86400: clips before [86400, 86600, 86800], DeleteGaps() "
+                   "returned True, clips after [86400, 86520, 86640]. The call "
+                   "closes gaps. Not re-measured here.",
+        "recommended": "Call DeleteGaps. The original failure was the timeline, "
+                       "not this method. See the recordFrame entry for the "
+                       "placement that built that timeline.",
+        "tags": ["timeline", "edit"],
+        "issue": 336,
+        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 (Windows); not re-measured here",
+    },
+    {
+        "symbol": "MediaPool.AddToPhotoAlbum",
+        "object": "MediaPool",
+        "signature": "(clips) -> [MediaPoolItem]",
+        "reality": "On Studio 21.1.2.10 (Windows), re-measured by the reporter, "
+                   "AddToPhotoAlbum returned None and the album stayed at 0 "
+                   "photos across three argument forms. CreatePhotoAlbumFromPhotos "
+                   "returned an album with 2 photos in the same session and the "
+                   "same project. On Studio 21.2.0.6 (Windows) the reporter "
+                   "measured the same result: None, the album at 0 photos, and "
+                   "CreatePhotoAlbumFromPhotos placing one photo in the same "
+                   "session and project. On Studio 19.1.3.7 "
+                   "(2026-11-01, dir() of the open project's MediaPool), "
+                   "AddToPhotoAlbum, CreateEmptyPhotoAlbum, "
+                   "CreatePhotoAlbumFromPhotos, and GetCurrentPhotoAlbum are "
+                   "absent.",
+        "recommended": "On 21.1.2 and 21.2.0, count the album's photos before "
+                       "and after and treat an unchanged count as failure. On "
+                       "19.1.3.7 the methods are not there; do not call them.",
+        "tags": ["silent-failure", "media-pool", "missing-method"],
+        "submit": "bug",
+        "issue": 336,
+        "verified_on": "dir() on Studio 19.1.3.7; the None result is the reporter's measurement on 21.1.2.10 and 21.2.0.6 (Windows) and was not re-measured here",
+    },
+    {
+        "symbol": "Timeline.ExportFrame",
+        "object": "Timeline",
+        "signature": "(frameOffset, settings) -> dict",
+        "reality": "WITHDRAWN. frameOffset is relative to StartFrame, valid "
+                   "from 0 through EndFrame - StartFrame - 1. On Studio "
+                   "21.1.2.10 a timeline at StartFrame 86400 and EndFrame 86880 "
+                   "accepted offset 0 and offset 479 and rejected offset 480 "
+                   "and the absolute frames 86400 and 86879. The original "
+                   "report passed absolute frames, including on a timeline "
+                   "whose StartFrame and EndFrame were both 86400. The "
+                   "rejection was the right answer to that argument. Not "
+                   "re-measured here.",
+        "recommended": "Pass a relative offset, 0 at GetStartFrame(). A caller "
+                       "that passes GetStartFrame() itself gets a rejection "
+                       "that reads like a failure. TimelineItem.ExportFrame "
+                       "addresses a clip's own frames.",
+        "tags": ["timeline", "export"],
+        "issue": 336,
+        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.1.2.10 (Windows); not re-measured here",
+    },
+    {
+        "symbol": "TimelineItem.SetPosition / Timeline.MoveItems",
+        "object": "TimelineItem / Timeline",
+        "signature": "SetPosition({startFrame[, trackType, trackIndex]}) -> bool; "
+                     "MoveItems([items], {startFrame[, trackType, trackIndex]}) -> bool",
+        "reality": "WITHDRAWN. Re-measured by the reporter on Studio 21.2.0.6 "
+                   "(Windows) on timelines whose clips sat inside their own "
+                   "range (StartFrame 86400). Both methods take a position "
+                   "dict, not a bare frame number. With the dict, "
+                   "SetPosition({'startFrame': 86800}) returned True and moved "
+                   "the clip from 86400 to 86800, 86400 moved it back, and 100 "
+                   "and -50 (below StartFrame) returned False and left it in "
+                   "place. GetPosition() and GetStart() agreed each time. "
+                   "trackType and trackIndex are optional, and a float "
+                   "startFrame (86800.0, 86800.5) was accepted and snapped to "
+                   "the whole frame. MoveItems([clip], {'trackType': 'video', "
+                   "'trackIndex': 1, 'startFrame': 87000}) returned True and moved the clip to 87000. The bare-int "
+                   "form SetPosition(86800) returned False for every input, "
+                   "in range or not: a wrong argument shape, which reads "
+                   "exactly like a broken method. The earlier reading was on "
+                   "Studio 21.1.2.10: SetPosition returned False for 0, 100, "
+                   "and -50, and MoveItems was not callable. That run was on a "
+                   "timeline whose StartFrame and EndFrame were both 86400, no "
+                   "input was at or after 86400, and the reporter cannot say "
+                   "whether it passed a dict or a bare int, so that build's "
+                   "answer to a correct in-range call is not known. This "
+                   "server does not call either method. Not re-measured here.",
+        "recommended": "Pass a dict, at least {'startFrame': frame}, with the "
+                       "frame at or after GetStartFrame(), and read GetStart() "
+                       "back. False from a bare int, or from a frame below "
+                       "StartFrame, is not evidence the method is broken. See "
+                       "the recordFrame entry for the placement that built the "
+                       "first timeline.",
+        "tags": ["timeline", "edit"],
+        "issue": 336,
+        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 (Windows), dict and bare-int forms; the 21.1.2.10 result was not repeated on a consistent timeline, and nothing was re-measured here",
+    },
+    {
+        "symbol": "TimelineItem.SetLeftOffset",
+        "object": "TimelineItem",
+        "signature": "(offset, ...) -> bool",
+        "reality": "SetLeftOffset moves the clip's start on the timeline and "
+                   "changes its source range. It is not a handle nudge that "
+                   "leaves the edit point in place. Measured by the reporter "
+                   "on Studio 21.2.0.6 (Windows), on a timeline at StartFrame "
+                   "86400: a clip at 86400 with source range 10-50 went to "
+                   "start 86395 and source start 5 on SetLeftOffset(5.0), and "
+                   "to start 86390 and source start 0 on SetLeftOffset(0.0). "
+                   "Both returned True. SetLeftOffset(-5.0) returned False. "
+                   "Both accepted calls left the clip's start below the "
+                   "timeline's StartFrame. The first report, on Studio "
+                   "21.1.2.10, had SetLeftOffset(5.0, False, True) moving a "
+                   "clip from frame 400 to about -86000 and growing it to "
+                   "about 86515 frames, with offset 0 not restoring it. That "
+                   "clip sat outside the timeline's declared range (frame 400, "
+                   "StartFrame 86400), and the result did not reproduce on a "
+                   "consistent timeline, so the call is not recorded as "
+                   "destructive. A live gap probe on an older build recorded "
+                   "SetLeftOffset as absent. This server only reads "
+                   "GetLeftOffset. Not re-measured here.",
+        "recommended": "Expect SetLeftOffset to move the clip's start as well "
+                       "as its source in point, and read GetStart() and "
+                       "GetLeftOffset() back. Check the new start against "
+                       "GetStartFrame(): the call returned True for a start "
+                       "below it. See the recordFrame entry for what a clip "
+                       "outside the timeline's range does to later calls.",
+        "tags": ["timeline", "edit", "trim"],
+        "issue": 336,
+        "verified_on": "Narrowed on the reporter's re-measurement, Studio 21.2.0.6 (Windows); not re-measured here",
+    },
+    {
+        "symbol": "TimelineItem.AddMarker at relative frame 0",
+        "object": "TimelineItem",
+        "signature": "(frameId, color, name, note, duration, customData) -> bool",
+        "reality": "WITHDRAWN. Re-measured by the reporter on Studio 21.2.0.6 "
+                   "(Windows), on a timeline at StartFrame 86400 and EndFrame "
+                   "86640: TimelineItem.AddMarker(0) on the clip sitting at "
+                   "StartFrame returned True, and TimelineItem.GetMarkers() "
+                   "showed the marker at key 0. A second marker at frame 5 "
+                   "landed as well. The earlier reading, on Studio 21.1.2.10, "
+                   "had the same call returning True with the marker absent; "
+                   "that readback was Timeline.GetMarkers(), and the 21.2.0.6 "
+                   "readback was TimelineItem.GetMarkers(). On 21.1.2.10 "
+                   "Timeline.AddMarker(0) and Timeline.AddMarker(200) both "
+                   "returned True and the marker was present. The first filing "
+                   "recorded Timeline.AddMarker(0) returning False; that was "
+                   "the wrong object. This server already reports success "
+                   "false when AddMarker returns false. Not re-measured here.",
+        "recommended": "Read a clip marker back with TimelineItem.GetMarkers(), "
+                       "and a timeline marker with Timeline.GetMarkers(). On "
+                       "21.2.0.6 a clip marker at relative frame 0 was written "
+                       "and read back.",
+        "tags": ["timeline", "marker"],
+        "issue": 336,
+        "verified_on": "Withdrawn on the reporter's re-measurement, Studio 21.2.0.6 (Windows); not re-measured here",
     },
     {
         "symbol": "Media Pool folder rename",
@@ -1708,6 +2189,82 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["silent-failure", "color", "node-graph", "layout", "drx"],
     },
     {
+        "symbol": "TimelineItem.AddVersion / Graph.ApplyGradeFromDRX (page-dependent)",
+        "object": "TimelineItem / Graph",
+        "signature": "AddVersion(name, type) -> bool; ApplyGradeFromDRX(path, gradeMode) -> bool",
+        "reality": "Both return False for every clip while the GUI sits on the "
+                   "EDIT page, with no exception and no other signal. Measured on "
+                   "Studio 19.1.3.7 (2026-09-08) on a live conform: 12 of 12 "
+                   "clips failed from the edit page, then 12 of 12 applied after "
+                   "OpenPage('color') with nothing else changed; an earlier "
+                   "254-clip batch on the same timeline had succeeded while the "
+                   "page was color. Read-side calls (GetNodeGraph, GetNumNodes, "
+                   "GetVersionNameList) answer normally from the edit page, so "
+                   "the False cannot be told apart from a bad .drx or a locked "
+                   "clip without checking the page.",
+        "recommended": "Read GetCurrentPage() before any grade mutation; OpenPage"
+                       "('color') for the batch and restore the page afterwards. "
+                       "timeline_item_color.apply_trace_plan does this itself and "
+                       "reports {page: {before, switched, restored}}.",
+        "tags": ["silent-failure", "color", "grade", "page", "drx", "version"],
+    },
+    {
+        "symbol": "Graph.ApplyGradeFromDRX (timeline graph, empty pTrackVer)",
+        "object": "Graph",
+        "signature": "Timeline.GetNodeGraph().ApplyGradeFromDRX(path, gradeMode) -> bool",
+        "reality": "A .drx holds the clip grade in <pClipFullVer> (VerType 0) and the "
+                   "timeline grade in <pTrackVer> (VerType 1); a timeline-graph apply "
+                   "loads <pTrackVer>. When that block has HasCorrection false, which is "
+                   "what drx generate (direct) writes and what a clip still carries, "
+                   "the apply returns True, adds no grade and replaces the existing "
+                   "timeline graph with an empty one, deleting any node on it. Copying "
+                   "the clip <Body> into <pTrackVer> with HasCorrection true applied as "
+                   "expected (0 -> 1 node, no other graph changed).",
+        "recommended": "Check the file's <pTrackVer> before a timeline apply. "
+                       "graph.apply_grade_from_drx and timeline_item_color.safe_apply_drx "
+                       "with source='timeline' refuse a .drx whose <pTrackVer> is absent or "
+                       "has HasCorrection false (DRX_NO_TIMELINE_GRADE). Clear the "
+                       "timeline graph on purpose with reset_all_grades.",
+        "tags": ["silent-failure", "color", "grade", "drx", "node-graph", "timeline"],
+        "issue": 318,
+        "mitigation": ["_refuse_empty_track_grade"],
+        "verified_on": "DaVinci Resolve Studio 21.1.1.10 (issue #318; not re-measured here)",
+        "measured": "2026-10-27 on Studio 19.1.3.7 (tests/live_drx_apply_readback_validation.py): "
+                    "every Timeline.GetNodeGraph().ApplyGradeFromDRX returned False and left the "
+                    "timeline graph at 0 nodes, with the timeline grade present or empty, so "
+                    "the empty-graph replacement does not reproduce on that build. drx "
+                    "generate's single-node path writes no <pTrackVer> at all; the multi-node "
+                    "path writes one with HasCorrection false.",
+    },
+    {
+        "symbol": "Graph.ApplyGradeFromDRX (grade lands in another graph)",
+        "object": "Graph",
+        "signature": "TimelineItem.GetNodeGraph().ApplyGradeFromDRX(path, gradeMode) -> bool",
+        "reality": "The True return does not say which graph took the grade. On a clip "
+                   "in a color group, applying to the clip's graph replaced node 1 of "
+                   "the group's pre-clip graph instead (removing the LUT the group "
+                   "shared) and left the clip graph at one empty node. The manual says "
+                   "the Node Editor's graph dropdown (Clip / Group Pre-Clip / Group "
+                   "Post-Clip / Timeline) decides where a still's grade lands; whether "
+                   "the API follows the same rule has not been confirmed.",
+        "recommended": "Read every graph the grade could land in before and after the "
+                       "apply. graph.apply_grade_from_drx and "
+                       "timeline_item_color.safe_apply_drx compare node count, labels and "
+                       "LUTs of the clip, group pre/post and timeline graphs, return "
+                       "changed_graphs, and fail with DRX_APPLIED_TO_OTHER_GRAPH when only "
+                       "an untargeted graph changed. No change at all is reported, not "
+                       "failed: a same-structure grade changes only parameters, which no "
+                       "readback reaches, so confirm with a rendered frame.",
+        "tags": ["silent-failure", "color", "grade", "drx", "node-graph", "readback"],
+        "issue": 319,
+        "mitigation": ["_apply_drx_with_readback"],
+        "verified_on": "DaVinci Resolve Studio 21.1.1.10 (issue #319; not re-measured here)",
+        "measured": "2026-10-27 on Studio 19.1.3.7 (tests/live_drx_apply_readback_validation.py): "
+                    "a clip assigned to a color group took the grade in its own graph; the "
+                    "group pre/post graphs did not change. The readback detected the clip "
+                    "change through the node label.",
+    },
+    {
         "symbol": "MediaPool.AppendToTimeline clipInfo endFrame (exclusive bound)",
         "object": "MediaPool",
         "signature": "([{mediaPoolItem, startFrame, endFrame, recordFrame, "
@@ -1730,6 +2287,384 @@ API_TRUTH: List[Dict[str, Any]] = [
                        "previous recordFrame + duration; no ±1 corrections "
                        "when mirroring keep-ranges into clipInfos.",
         "tags": ["timeline", "edit", "off-by-one", "readback"],
+    },
+    {
+        "symbol": "Timeline.GetEndFrame (exclusive bound)",
+        "object": "Timeline",
+        "signature": "() -> int",
+        "reality": "GetEndFrame() is an EXCLUSIVE bound, one past the last "
+                   "frame: a timeline's frame count is "
+                   "GetEndFrame() - GetStartFrame(), not that plus one. "
+                   "Measured live on Studio 19.1.3.7 (2026-09-26): a "
+                   "timeline whose only full-length item is a 32742-frame "
+                   "clip (media-pool 'Frames' 32742, 'End' 32741) reads "
+                   "GetStartFrame() 0 / GetEndFrame() 32742, and that item's "
+                   "TimelineItem.GetEnd() is also 32742 - the same half-open "
+                   "convention as clipInfo endFrame above. Until v4.8.21 two "
+                   "readers here (granular get_current_timeline and "
+                   "get_project_info's per-timeline duration) added 1 and "
+                   "reported 601 frames for a 600-frame timeline while every "
+                   "other duration path in the server did not (PR #269).",
+        "recommended": "duration_frames = GetEndFrame() - GetStartFrame(). "
+                       "The last frame index is GetEndFrame() - 1. Apply the "
+                       "same rule to TimelineItem.GetEnd(): an item occupies "
+                       "[GetStart(), GetEnd()).",
+        "tags": ["timeline", "off-by-one", "readback", "duration"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
+        "symbol": "MediaPool.ImportTimelineFromFile (internal sequence name overrides timelineName)",
+        "object": "MediaPool",
+        "signature": "(filePath, {timelineName, importSourceClips, ...}) -> Timeline",
+        "reality": "For FCP7 XML, the sequence name INSIDE the file wins over "
+                   "the timelineName import option. When the internal name "
+                   "matches an existing timeline, the call returns that "
+                   "EXISTING timeline — no error, no new timeline — so an "
+                   "export→edit→re-import loop keying uniqueness on the option "
+                   "'succeeds' while operating on one timeline forever "
+                   "(issue #171, Studio 21.0.4.5; wrapper behavior verified on "
+                   "19.1.3.7). Distinct from the documented repeated-"
+                   "timelineName None return: here the option is fresh and the "
+                   "file's name is stale. THE NAMING AUTHORITY DIFFERS PER "
+                   "FORMAT (all measured on 19.1.3.7): FCP7 XML ignores "
+                   "timelineName entirely (internal <name> wins); AAF honours "
+                   "timelineName when given and falls back to its internal "
+                   "name; OTIO honours timelineName; and .drt names the "
+                   "timeline after the FILE (see the .drt entry below). Only "
+                   "FCP7 exhibits the returned-existing trap.",
+        "recommended": "Rewrite the <sequence><name> inside the file to the "
+                       "intended name before importing — "
+                       "timeline.import_timeline_checked does this "
+                       "automatically for FCP7 XML and errors when a "
+                       "non-rewritable format still returns an existing "
+                       "timeline. Never treat a truthy return as proof of "
+                       "creation; check the returned timeline's id against "
+                       "the pre-import set.",
+        "tags": ["timeline", "import", "silent-failure", "unreliable-return"],
+        "submit": "bug",
+        "issue": 171,
+    },
+    {
+        "symbol": "Imported media renders only with NATIVE pool descriptors (repointed entries read back fine, render never)",
+        "object": "MediaPool / render engine",
+        "reality": "An imported archive's media links by the pool entry's DEEP "
+                   "descriptors (compressed Clip identity blobs, Radiometry, "
+                   "keyed-dict FieldsBlobs, stream data), not by the visible "
+                   "MediaFilePath. A pool entry whose visible fields all name "
+                   "the right file but whose deep blobs describe another "
+                   "imports cleanly, reads back perfectly (items, names, "
+                   "source frames, linked counts), and then either renders "
+                   "BLACK or fails with 'Full resolution media not found' — "
+                   "and worse, when the stale identity matches a file that "
+                   "exists on the machine, Resolve links THAT file (observed: "
+                   "a template captured from a client clip silently linked "
+                   "the client clip). Measured by bisection on Studio "
+                   "19.1.3.7: pristine native archives render (YAVG 123), "
+                   "every synthesized/repointed variant read back identically "
+                   "and did not.",
+        "recommended": "Never synthesize pool media descriptors. Capture them "
+                       "natively once per file with "
+                       "media_pool.capture_media_template (builds a scratch "
+                       "project around the file, caches the native element), "
+                       "and author with drt.assemble, which transplants the "
+                       "cached element and rewires MediaRefs — rendered "
+                       "output then matches a natively built timeline "
+                       "exactly. Always render-verify authored timelines; "
+                       "structural readback cannot see this class.",
+        "tags": ["media-pool", "import", "render", "silent-failure", "readback"],
+    },
+    {
+        "symbol": "A timeline's start timecode lives in the pool clip's MediaExtents blob (patchable offline)",
+        "object": "Sm2MpTimelineClip.MediaExtents",
+        "reality": "The start timecode of a timeline is stored in exactly "
+                   "one non-cosmetic place in a .drp/.drt: the media pool "
+                   "timeline clip's MediaExtents blob, a 16-byte pair of "
+                   "LE doubles [startSeconds, durationSeconds] (measured: "
+                   "02:03:04:05 @24 appears only as 7384.2083 there and in "
+                   "a UI-state blob). Patching startSeconds offline and "
+                   "importing yields a timeline at the new start timecode "
+                   "with clips at their absolute frames, and it renders.",
+        "recommended": "To author a non-default start TC offline, patch "
+                       "MediaExtents (drt.assemble spec.startFrame does "
+                       "this) and keep clip Start frames >= the new origin "
+                       "- clips before it are silently dropped on import. "
+                       "For conform, assemble_from_interchange "
+                       "preserveStartTimecode=true anchors at the "
+                       "turnover's real first record frame instead of "
+                       "01:00:00:00.",
+        "tags": ["timecode", "drt", "import"],
+        "submit": "missing",
+    },
+    {
+        "symbol": "Timeline import MERGES pool media by a coarse identity - similar files can silently cross-link",
+        "object": "ImportTimelineFromFile / media pool",
+        "reality": "When a .drt import lands in a project that already "
+                   "holds a media entry whose pool identity blob matches "
+                   "the incoming one, Resolve MERGES them and every clip "
+                   "relinks to the EXISTING media - silently. The identity "
+                   "is coarse: two different files (5.6MB vs 93KB, "
+                   "different names, mtimes 1s apart) had identity blobs "
+                   "byte-identical except internal uuids, and the second "
+                   "file's clips all played the first file's picture "
+                   "(readback showed the wrong clip NAME; measured E33/E34 "
+                   "on 19.1.3.7). Importing the same archive into a FRESH "
+                   "project materialized both files correctly - the merge "
+                   "only bites across imports.",
+        "recommended": "After importing an authored timeline into a "
+                       "non-empty project, verify per-item file paths (or "
+                       "render probe frames) before trusting the conform - "
+                       "linked==total cannot see a cross-link. Files "
+                       "generated in the same second are the risk class; "
+                       "distinct mtimes distinguish them.",
+        "tags": ["import", "media-pool", "silent-failure", "drt"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "Embedded source timecode lives in the clip's MediaStartTime (SECONDS); AAF duplicates audio per channel",
+        "object": "Sm2TiVideoClip.MediaStartTime / AAF export",
+        "reality": "Two conform-ingest measurements (2026-08-30, rich "
+                   "Resolve 19 AAF export + its sources). (1) A source with "
+                   "embedded timecode is referenced by the timeline clip's "
+                   "<MediaStartTime> in SECONDS (01:00:00:00 -> 3600); a "
+                   "transplant clone keeping the template donor's 0 imports "
+                   "and reads back fine but the render fails with 'Full "
+                   "resolution media not found at 01:00:00:00'. (2) The AAF "
+                   "export carries one event per audio CHANNEL: every "
+                   "A-track event of a dual-mono clip arrives twice with "
+                   "identical ranges.",
+        "recommended": "capture_media_template harvests mediaStartTime and "
+                       "the native clip elements; drt.assemble clones the "
+                       "source's own captured clip per cut (render-verified: "
+                       "the TC-bearing source plays picture and audio, and "
+                       "the full AAF route renders frame-accurately). "
+                       "Re-capture templates for TC-bearing media. The "
+                       "assemble bridge merges identical audio channel legs "
+                       "(report.audioChannelLegsMerged) instead of refusing "
+                       "them as a same-track overlap.",
+        "tags": ["timecode", "aaf", "audio", "drt", "silent-failure"],
+        "submit": "missing",
+    },
+    {
+        "symbol": "Audio tracks cannot be grown in an imported timeline; Fairlight strips live in the pool Sm2Sequence.FieldsBlob",
+        "object": "Sm2TiTrack (audio) / FLStudioModelBA",
+        "reality": "An audio track added to a SeqContainer by cloning "
+                   "imports fine, reads back fine (track count, items, "
+                   "everything), and renders SILENT. The per-timeline "
+                   "Fairlight model (FLStudioModelBA, ~7KB compressed to "
+                   "~420KB, inside the media pool's Sm2Sequence.FieldsBlob) "
+                   "holds one strip per audio track, and a track without a "
+                   "strip is mute. Measured by elimination on 19.1.3.7: "
+                   "clip byte-identical to a live-authored one, track "
+                   "byte-identical (SubType is the CHANNEL FORMAT code - "
+                   "1=mono - not an ordinal), pool entry shared with a "
+                   "playing A1 clip - still silent; only a timeline whose "
+                   "template was CAPTURED with the tracks plays.",
+        "recommended": "Never clone audio tracks offline. Capture the "
+                       "template with the audio tracks already present "
+                       "(the r19 media template carries 8 mono tracks with "
+                       "valid strips; drt.assemble audioOnly cuts land on "
+                       "them and render at native level). Refuse placements "
+                       "beyond the captured ceiling. Audio aliveness is "
+                       "readback-blind: verify by rendered RMS, not "
+                       "structure.",
+        "tags": ["fairlight", "audio", "import", "silent-failure", "drt"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "MediaTimemapBA keyframes are generation-split; 19.x silently ignores the R21 protobuf form",
+        "object": "Sm2TimeMap (per-clip retime blob)",
+        "reality": "Resolve 21 encodes a retimed clip's KeyframesBA as "
+                   "protobuf points; Resolve 19.1.3 encodes it as a "
+                   "keyed-dict of keyed-dict keyframes ({interp, YOut, YIn, "
+                   "Y, XOut, XIn, X}). On import, 19 SILENTLY IGNORES the "
+                   "protobuf form — the clip reads back and plays at 100% "
+                   "with no warning (measured: identical timelines, one per "
+                   "form; protobuf → source 0..96 over 96 frames, keyed → "
+                   "source 0..48 over 96 frames and a live 50% render). "
+                   "The map spans the WHOLE source stretched by 1/speed; "
+                   "the clip's <In>/<Duration> window into it in RECORD "
+                   "frames (srcIn converts by /speed). REVERSE is the same "
+                   "envelope with the Y endpoints swapped - kf0=(0,YMax), "
+                   "kf1=(XMax,0) - and In then measures from the source "
+                   "END: (frames - srcIn - dur*speed)/speed (measured: a "
+                   "reversed srcIn-24 dur-48 cut reads back source 71->23). "
+                   "A FLAT map (both keyframes at the same Y - a freeze) is "
+                   "the one shape where readback and render DIVERGE: the "
+                   "item reads back frozen (source 96..96) but renders "
+                   "MOVING (48/48 unique frames measured). Do not author "
+                   "freezes as flat timemaps. AUDIO clips ignore the "
+                   "timemap entirely: a 50% keyed map on an imported audio "
+                   "clip reads back retimed (source 0..48 over 96 record "
+                   "frames) but RENDERS at 100% - unchanged pitch and "
+                   "spectrum (highpass/lowpass split identical to the 1x "
+                   "reference).",
+        "recommended": "Author retimes for pre-21 hosts with the keyed "
+                       "form (drt.assemble cuts[].speed does this; encoder "
+                       "byte-exact against a live 19.1.3.7 harvest). Treat "
+                       "any cross-generation timemap as unverified until a "
+                       "readback shows the retimed source range.",
+        "tags": ["retime", "import", "silent-failure", "drt"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "Imported Fusion comps render via byte-keyed disk cache on 19.x (offline comp edits render black)",
+        "object": "Fusion / render engine",
+        "reality": "On Studio 19.1.3.7, a Fusion composition arriving via "
+                   "timeline import renders only when the machine's Fusion "
+                   "disk cache (CacheClip/) holds frames keyed to the comp "
+                   "blob's EXACT bytes. Measured by discrimination: the "
+                   "untouched harvested title rendered its text; the same "
+                   "blob after an IDENTITY recompression — byte-identical "
+                   "Lua, different zlib bytes, verified consistent framing — "
+                   "imported, read back perfectly, and rendered black; a "
+                   "text-patched blob (also byte-verified) rendered black "
+                   "the same way. The live-render fallback for imported "
+                   "comps does not produce frames on 19; 21-generation "
+                   "hosts render imported comps live (the template-splice "
+                   "title/generator primitives were proven there).",
+        "recommended": "Never edit an imported comp's bytes offline for a "
+                       "19.x host — no valid re-encoding can hit the cache. "
+                       "Author media offline (renders everywhere via the "
+                       "native-descriptor transplant) and set title text "
+                       "POST-IMPORT with timeline.set_title_text, whose "
+                       "Fusion-comp write path is live-verified on 19.1.3. "
+                       "Built-in GENERATORS are exempt: Sm2TiGenerator "
+                       "clips carry no Fusion comp, and offline-authored "
+                       "Solid Color / SMPTE Color Bar / Grey Scale all "
+                       "render live from an imported .drt (measured YAVG "
+                       "16 / 104.9 / 125.1 over a 234 white base). "
+                       "Render-verify any imported Fusion TITLE before "
+                       "delivery; structural readback cannot see this.",
+        "tags": ["fusion", "render", "import", "silent-failure"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "MediaPool.ImportTimelineFromFile (.drt requirements and filename naming)",
+        "object": "MediaPool",
+        "signature": "(drtPath, {importSourceClips, ...}) -> Timeline",
+        "reality": "Fully mapped by bisection on Studio 19.1.3.7: a .drt IS "
+                   "a .drp that ImportTimelineFromFile accepts — a whole "
+                   "saved-project export renamed .drt imports, clips intact. "
+                   "Requirements: (1) project.xml present; (2) MediaPool/"
+                   "MpFolder.xml present — it holds the Sm2Sequence/"
+                   "Sm2Timeline objects; (3) the SeqContainer keeps its "
+                   "ORIGINAL uuid path — renaming it 'succeeds' with an "
+                   "EMPTY timeline (items=0, no error), the nastiest variant; "
+                   "(4) version stamps at or below the host's ProjectVersion; "
+                   "(5) native blob schema — flat template containers are "
+                   "refused; (6) the source must be a SAVED export "
+                   "(ExportProject snapshots the saved DB state, so an "
+                   "unsaved timeline exports EMPTY tracks). Every "
+                   "Sm2MpTimelineClip block in MpFolder imports as a "
+                   "timeline: extra blocks arrive as ghost empty timelines "
+                   "unless removed (match blocks via the kept container's "
+                   "track <Sequence> DbIds). The imported timeline is named "
+                   "after the FILE, and a refused import can raise a modal "
+                   "dialog that BLOCKS the scripting call until a human "
+                   "dismisses it.",
+        "recommended": "Follow the recipe: drt.extract_from_drp implements "
+                       "it (original container path, MpFolder carried, ghost "
+                       "blocks removed, Gallery dropped), and drt.assemble "
+                       "authors importable native-schema archives from "
+                       "scratch (template-spliced; pass targetAppVersion on "
+                       "pre-21 hosts). Save the project before ExportProject. "
+                       "Name the timeline by naming the FILE. Never batch "
+                       "speculative .drt imports unattended — one refusal "
+                       "can hold the session hostage behind its dialog; "
+                       "timeline.import_timeline_checked refuses the flat "
+                       "authored shape up front for exactly that reason.",
+        "tags": ["timeline", "import", "silent-failure", "headless"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "MediaPool.AppendToTimeline clipInfo recordFrame (timeline-absolute origin)",
+        "object": "MediaPool",
+        "signature": "([{mediaPoolItem, startFrame, endFrame, recordFrame, "
+                     "trackIndex, mediaType}]) -> [TimelineItem]",
+        "reality": "clipInfo recordFrame is TIMELINE-ABSOLUTE: it counts from "
+                   "Resolve's global frame zero, not from the timeline's own "
+                   "GetStartFrame(). A timeline with the default 01:00:00:00 "
+                   "start begins at frame 86400, so recordFrame=0 places the "
+                   "item about an hour BEFORE the timeline starts. Nothing "
+                   "reports the mistake, because the items are real and "
+                   "self-consistent: AppendToTimeline returns them, "
+                   "GetName/GetSourceStartFrame/GetSourceEndFrame all read back "
+                   "the expected values, and the bin count is right. Only a "
+                   "render exposes it — the engine walks the timeline's own "
+                   "start->end range, so the job reports JobStatus Complete at "
+                   "100% in under 2s and writes a ~6KB stub for a 405s "
+                   "timeline. The trap is that the two frame conventions sit "
+                   "side by side: marker frameIds ARE timeline-relative "
+                   "(frame 0 == first frame), while recordFrame and "
+                   "TimelineItem.GetStart/GetEnd are absolute. Distinct from "
+                   "the null-id entry below, which is a recordFrame landing in "
+                   "an OCCUPIED span rather than before the start. Worse, the "
+                   "render JOB's own metadata lies too: Resolve rewrites the "
+                   "job's MarkIn/MarkOut down to the collapsed extent (measured "
+                   "live on 19.1.3.7: 96 frames of content before start -> an "
+                   "explicit 96-frame mark range became a 1-frame job, Complete "
+                   "at 100%, a 1-frame black stub), so output-duration vs "
+                   "job-mark-range checks read clean. The only truthful "
+                   "readback is the timeline items themselves, which report "
+                   "their real GetStart/GetEnd — before the start frame. "
+                   "On Studio 21.1.2.10 the timeline's own range is left "
+                   "untouched as well: clips placed at absolute 0/200/400 "
+                   "while StartFrame is 86400, and StartFrame stays equal to "
+                   "EndFrame (duration 0) through SetProperty and through "
+                   "closing and reopening the timeline (issue #336). A call "
+                   "that addresses the timeline by that declared range then "
+                   "behaves as it does on an empty timeline. "
+                   "Verified on "
+                   "Studio 20.3.2.9 (v2.17.1 probe: relative record_frame 12 "
+                   "landed at 86400 + 12 = 86412, absolute preserved 86484), "
+                   "independently on Studio 21.0.4.5 (issue #164), and the "
+                   "mark-range rewrite on Studio 19.1.3.7 (2026-08-29).",
+        "recommended": "Offset every recordFrame by timeline.GetStartFrame(). "
+                       "This server already does it: "
+                       "media_pool.append_to_timeline defaults to "
+                       "record_frame_mode='relative' and adds the start frame, "
+                       "so pass record_frame_mode='absolute' only for raw "
+                       "Resolve frame numbers — and since v2.103.5 an absolute "
+                       "value below the timeline start is refused outright. "
+                       "When driving the API directly, "
+                       "never treat JobStatus Complete as proof a render "
+                       "worked — and do not trust the job's MarkIn/MarkOut as "
+                       "the expected duration either. render.verify_output "
+                       "(v2.104.1) cross-checks the job against its timeline's "
+                       "item extents and flags items before the start frame.",
+        "tags": ["timeline", "edit", "render", "silent-failure", "media-pool"],
+        "issue": 164,
+    },
+    {
+        "symbol": "Project.GetRenderJobStatus JobStatus (localized display string)",
+        "object": "Project",
+        "signature": "(jobId) -> {JobStatus, CompletionPercentage, "
+                     "TimeTakenToRenderInMs, Error?}",
+        "reality": "JobStatus is a display string that follows the application "
+                   "language, not an enum. An English install reports "
+                   "\"Complete\"; an Italian install reports \"Concluso\" for "
+                   "the same finished job — read back as {JobStatus: "
+                   "\"Concluso\", CompletionPercentage: 100, "
+                   "TimeTakenToRenderInMs: 1225} on Studio 21.0.2.4 / macOS 15 "
+                   "with the output file complete on disk (issue #191, "
+                   "reporter's session). Any code that compares the field to "
+                   "the English word fails every non-English Resolve with an "
+                   "error that says the opposite of what happened; this "
+                   "server's single-frame capture did exactly that until "
+                   "v2.210.1. CompletionPercentage is numeric and "
+                   "locale-independent, and Error is populated on a failed "
+                   "job in every language.",
+        "recommended": "Never gate on the JobStatus string. Treat a job as "
+                       "finished when CompletionPercentage reaches 100 and "
+                       "Error is empty, then confirm the output file exists — "
+                       "the file is the real proof either way (see the "
+                       "recordFrame entry above for a Complete job that wrote "
+                       "a stub). Report JobStatus verbatim for humans only. "
+                       "This server's _render_job_completed() applies the rule "
+                       "to frame capture and render.verify_output.",
+        "tags": ["render", "localization", "silent-failure"],
+        "submit": "missing",
+        "issue": 191,
     },
     {
         "symbol": "Timeline.DeleteClips (requires the Edit page; flaky first attempt)",
@@ -2009,6 +2944,130 @@ API_TRUTH: List[Dict[str, Any]] = [
         "submit": "missing",
     },
     {
+        "symbol": "Project.GetCurrentRenderMode (switches to the Deliver page)",
+        "object": "Project",
+        "signature": "() -> int",
+        "reality": "A getter with a side effect: calling it switches Resolve to "
+                   "the Deliver page. Measured 2026-09-30 on Studio 19.1.3.7 from "
+                   "the Edit, Color and Fairlight pages: GetCurrentPage() read "
+                   "'deliver' immediately afterwards, every time. The other "
+                   "render readers do not do this — GetCurrentRenderFormatAndCodec, "
+                   "GetRenderFormats, GetRenderCodecs, GetRenderResolutions, "
+                   "GetRenderJobList, GetRenderPresetList, IsRenderingInProgress "
+                   "and Timeline.GetMarkInOut all left the page alone in the same "
+                   "run. The render WRITERS all switch: SetCurrentRenderMode, "
+                   "SetCurrentRenderFormatAndCodec, SetRenderSettings, "
+                   "AddRenderJob and StartRendering each moved Edit to Deliver; "
+                   "DeleteRenderJob did not. Nothing switches back on its own. "
+                   "Issue #270 reported the consequence on Studio 21.1.0.17 — a "
+                   "frame capture that left the user on Deliver — but the "
+                   "per-call measurement was not repeated on that build.",
+        "recommended": "Read GetCurrentPage() BEFORE the first render call, not "
+                       "after, and OpenPage back when done. A page read after "
+                       "GetCurrentRenderMode is always 'deliver', which makes a "
+                       "restore look unnecessary — that ordering is how the "
+                       "capture stranded users. "
+                       "src/utils/page_lock.py:restoring_page reads first, "
+                       "restores after, and reads the page back to confirm.",
+        "tags": ["render", "deliver", "page", "side-effect", "getter"],
+        "submit": "bug",
+        "issue": 270,
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_restoring_page", "_playhead_frame_render"],
+    },
+    {
+        "symbol": "Project.SetRenderSettings (an empty CustomName rejects the whole payload)",
+        "object": "Project",
+        "signature": "({settings}) -> bool",
+        "reality": "SetRenderSettings returns False for {'CustomName': ''} and "
+                   "for {'CustomName': None}, and when that key rides in a larger "
+                   "payload the WHOLE payload is rejected, not just the name. "
+                   "Measured 2026-09-30 on Studio 19.1.3.7: with the render range "
+                   "pinned to one frame, {SelectAllFrames: True, MarkIn: start, "
+                   "MarkOut: end, CustomName: ''} returned False and a job added "
+                   "afterwards still carried MarkIn == MarkOut == the pinned "
+                   "frame; the same payload without CustomName returned True and "
+                   "the job carried the whole timeline. A single space IS "
+                   "accepted, and becomes the file name. So a custom name, once "
+                   "set, cannot be cleared through this API, and there is no "
+                   "GetRenderSettings to read the previous one back from.",
+        "recommended": "Never send an empty CustomName, and never bundle a "
+                       "best-effort key with keys that matter: send each setting "
+                       "in its own payload and check its return. Better, do not "
+                       "write CustomName at all when the name is not yours to "
+                       "keep. To see what a job will inherit, AddRenderJob, read "
+                       "MarkIn/MarkOut/TargetDir/OutputFilename off "
+                       "GetRenderJobList, then DeleteRenderJob.",
+        "tags": ["render", "deliver", "silent-failure", "unreliable-return"],
+        "submit": "bug",
+        "issue": 270,
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_playhead_frame_render"],
+    },
+    {
+        "symbol": "Project.AddRenderJob (the only readback for render settings)",
+        "object": "Project",
+        "signature": "() -> str",
+        "reality": "There is no GetRenderSettings, but a queued job carries the "
+                   "settings it inherited. Measured 2026-09-30 on Studio 19.1.3.7: "
+                   "after AddRenderJob, the matching GetRenderJobList entry "
+                   "reports TargetDir, OutputFilename (the custom name, or the "
+                   "timeline name when none was ever set, plus the format's "
+                   "extension), MarkIn/MarkOut, VideoFormat/VideoCodec, "
+                   "RenderMode and PresetName, and DeleteRenderJob removes it. "
+                   "The round trip took about 150 ms and switches Resolve to the "
+                   "Deliver page. Queuing two identical jobs, or a job whose "
+                   "output file already exists, raised no dialog and returned "
+                   "distinct ids. Limits: AddRenderJob returns '' when no "
+                   "TargetDir has ever been set, and also in Individual-clips "
+                   "mode on a generator-only timeline, so neither state can be "
+                   "read this way. Once set, TargetDir cannot be cleared — "
+                   "SetRenderSettings returns False for '' and for None — though "
+                   "a TargetDir that does not exist is accepted. CustomName has "
+                   "no direct readback: it is only visible folded into "
+                   "OutputFilename.",
+        "recommended": "To preserve a user's output folder across work that has "
+                       "to change it: in single-clip mode, queue a job, read "
+                       "TargetDir off its entry, delete the job, and write "
+                       "TargetDir back afterwards. Leave CustomName alone "
+                       "wherever possible — it can be neither read nor cleared; "
+                       "render into a private folder and take the file that "
+                       "appears instead of naming it.",
+        "tags": ["render", "deliver", "readback", "unsupported"],
+        "submit": "missing",
+        "issue": 270,
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_render_target_dir", "_playhead_frame_render"],
+    },
+    {
+        "symbol": "Resolve.GetUIManager / UIManager.OpenProjectSettings / OpenPreferences (do not exist)",
+        "object": "Resolve",
+        "reality": "No scripting call opens the Project Settings or Preferences "
+                   "dialog. Measured 2026-09-30 on Studio 19.1.3.7, direct "
+                   "connection: dir(resolve) lists 23 methods and GetUIManager "
+                   "is not among them (getattr returns None; hasattr says True, "
+                   "as it does for every name). Fusion().UIManager is a real "
+                   "object with 15 names — AddNotify, Comp, Composition, "
+                   "DoAction, FindWindow, FindWindows, GetData, GetEvent, GetID, "
+                   "GetReg, QueueAction, QueueEvent, RemoveNotify, SetData, "
+                   "TriggerEvent — and none of OpenProjectSettings, "
+                   "OpenPreferences, SaveUILayout or LoadUILayout. None of those "
+                   "names, nor GetUIManager, appears in the 21.1 typed API "
+                   "either. Code written against them calls None and raises "
+                   "\"'NoneType' object is not callable\"; wrapped in a broad "
+                   "except, that reads as an ordinary failure. Whether "
+                   "UIManager.DoAction or QueueAction can open these dialogs was "
+                   "not tried: both dialogs are modal, and a modal dialog blocks "
+                   "the scripting API until a person closes it.",
+        "recommended": "Do not offer to open these dialogs. Read and write "
+                       "project settings through Project.GetSetting/SetSetting. "
+                       "UI layouts go through Resolve.SaveLayoutPreset / "
+                       "LoadLayoutPreset, which do exist. Probe with "
+                       "resolve_probe.has_method, never hasattr.",
+        "tags": ["ui", "unsupported", "dialog"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+    },
+    {
         "symbol": "ProjectManager.SaveProject",
         "object": "ProjectManager",
         "signature": "() -> bool",
@@ -2083,6 +3142,1093 @@ API_TRUTH: List[Dict[str, Any]] = [
         "tags": ["gallery", "stills", "headless", "unreliable-return"],
         "submit": "bug",
     },
+    {
+        "symbol": "MediaPool.AppendToTimeline (null-id timeline items)",
+        "object": "MediaPool",
+        "signature": "([{clipInfo}, ...]) -> [TimelineItem]",
+        "reality": "The returned TimelineItem objects can have an unreadable/empty "
+                   "GetUniqueId, notably when the clipInfo recordFrame lands in a "
+                   "span still occupied by another item (any duplicate-then-delete "
+                   "'move' whose offset is smaller than the item duration hits "
+                   "this). The item may not actually exist on the timeline. A "
+                   "session that trusted the non-empty return and deleted the "
+                   "sources lost 26 clips (Portugal timeline, 2026-08-19).",
+        "recommended": "Never treat AppendToTimeline's return as proof of "
+                       "placement. Re-enumerate the track and match on record "
+                       "frame + duration before any dependent delete; never "
+                       "shift items by duplicate-then-delete into occupied "
+                       "spans — use timeline.ripple_insert, which rebuilds the "
+                       "tail into free space and verifies by readback.",
+        "tags": ["editorial", "silent-failure", "unreliable-return", "timeline"],
+        "submit": "bug",
+        "mitigation": ["_append_and_recover_timeline_item duplicate_verified gate",
+                       "_timeline_ripple_insert_impl"],
+    },
+    {
+        "symbol": "TimelineItem.SetCDL (write-only — no GetCDL anywhere)",
+        "object": "TimelineItem",
+        "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> Bool",
+        "reality": "SetCDL writes a node's CDL but no object exposes a read: "
+                   "no GetCDL on TimelineItem or Graph in the API reference, "
+                   "and dir() on a live Graph confirms (Studio 19.1.3.7). A "
+                   "grade applied via SetCDL cannot be read back, diffed, or "
+                   "verified through the API.",
+        "recommended": "Track intended CDL values in the caller, or read the "
+                       "actual grade by exporting a DRX still and decoding it "
+                       "(this repo's drx tool decodes 100% of DRX params — "
+                       "slope/offset/power/sat included).",
+        "tags": ["color", "missing-method", "readback"],
+        "submit": "missing",
+    },
+    {
+        "symbol": "Graph.SetNodeEnabled (write-only — no GetNodeEnabled)",
+        "object": "Graph",
+        "signature": "(nodeIndex, bool) -> Bool",
+        "reality": "A node's bypass state can be set but never read: no "
+                   "GetNodeEnabled in the API reference, and dir() on a live "
+                   "Graph confirms (Studio 19.1.3.7). After a SetNodeEnabled "
+                   "the caller cannot verify it took, and the pre-existing "
+                   "state of a node someone toggled in the UI is unknowable.",
+        "recommended": "Treat node-enable state as write-only: record what "
+                       "you set, and verify visually (rendered-frame compare) "
+                       "when the state matters.",
+        "tags": ["color", "missing-method", "readback"],
+        "submit": "missing",
+    },
+    {
+        "symbol": "TimelineItem.SetKeyframeInterpolation (write-only)",
+        "object": "TimelineItem",
+        "signature": "(property, frame, type) -> Bool",
+        "reality": "Interpolation can be written per keyframe but nothing "
+                   "returns it: GetKeyframeAtIndex/GetPropertyAtKeyframeIndex "
+                   "expose frame and value only (API reference). On Studio "
+                   "19.1.3.7 the whole keyframe method family is absent from "
+                   "dir() — these methods are 20.x+.",
+        "recommended": "Record interpolation choices in the caller; readback "
+                       "is not available at any version.",
+        "tags": ["timeline", "missing-method", "readback", "keyframes"],
+        "submit": "missing",
+    },
+    {
+        "symbol": "Resolve.SetHighPriority (write-only; irreversible before 21.1)",
+        "object": "Resolve",
+        "signature": "() -> Bool  (19.x); (highPriority: bool) -> bool  (21.1 typed stub)",
+        "reality": "VERSION-SCOPED. On Studio 19.1.3.7 (measured here) the "
+                   "method takes no argument and raises priority; there is no "
+                   "getter and no way to lower it again through the API "
+                   "(no getter in dir()), so it is irreversible for the session. "
+                   "Resolve 21.1 retyped it SetHighPriority(highPriority: bool) "
+                   "-> bool, documented as 'script execution priority to high or "
+                   "normal'. Reported by @legionsound (issue #207) from Studio "
+                   "21.1.0.14 on macOS, 2026-09-09; NOT reproduced here (no 21.1 "
+                   "install). One live session, in order: (False) -> True, "
+                   "(True) -> True, () -> False, (1) -> False, ('high') -> False, "
+                   "(False) -> True. So on 21.1 the no-argument call is a NO-OP "
+                   "that reports its own failure, only a real bool is accepted "
+                   "(1 and 'high' are rejected like the missing argument), and "
+                   "the setting is REVERSIBLE: SetHighPriority(False) restores "
+                   "normal. There is still no getter on any build — dir() on the "
+                   "live 21.1 Resolve object shows SetHighPriority as the only "
+                   "priority-related name — so the current state cannot be read "
+                   "back on either generation.",
+        "recommended": "On 21.1+ pass a real bool; never forward 1 or a string "
+                       "(coerce first — resolve_control set_high_priority and "
+                       "granular set_high_priority do, and refuse values that "
+                       "name no boolean). On older builds call it only when the "
+                       "user asked for a long scripted job on a dedicated "
+                       "machine: it cannot be lowered without restarting "
+                       "Resolve, which is why both tools refuse high=false "
+                       "there. No build offers readback, so report the native "
+                       "return, never a confirmed state.",
+        "tags": ["app-control", "missing-method", "readback", "version-gated", "reported"],
+        "submit": "missing",
+        "issue": 207,
+        "mitigation": ["resolve_control.set_high_priority", "set_high_priority"],
+    },
+    {
+        "symbol": "Project.IsRenderingInProgress (stuck True after deleting the rendering project)",
+        "object": "Project",
+        "signature": "() -> Bool",
+        "reality": "Deleting or closing a project while its render job is "
+                   "still running orphans the render and wedges the whole "
+                   "render pipeline: the output file stops growing and "
+                   "Resolve idles at 0% CPU, IsRenderingInProgress on the "
+                   "NEXT current project reports True indefinitely, "
+                   "StopRendering does not clear it, NEW render jobs sit at "
+                   "0% forever (then StartRendering starts returning False), "
+                   "and Resolve.Quit() is refused because the app believes a "
+                   "render is running — even project creation can start "
+                   "returning None behind the quit-confirm dialog "
+                   "(reproduced live on Studio 19.1.3.7, 2026-08-29).",
+        "recommended": "Never close or delete a project while "
+                       "IsRenderingInProgress is True — StopRendering first, "
+                       "wait for False, then close. Once wedged, only a "
+                       "manual quit (confirming the dialog) or force-quit "
+                       "clears it; treat a True that persists at 0% CPU with "
+                       "a static output file as stuck rather than rendering. "
+                       "Poll GetRenderJobStatus for completion instead of "
+                       "IsRenderingInProgress, which this failure poisons.",
+        "tags": ["render", "silent-failure", "unreliable-return"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "TimelineItem.CreateMagicMask (needs operator clicks)",
+        "object": "TimelineItem",
+        "signature": "(mode) -> bool",
+        "reality": "Returns False when the item carries no Magic Mask clicks. "
+                   "Magic Mask v2 is click-driven (manual ch. 139; strokes are "
+                   "the legacy v1 interface) and the scripting API has no way to "
+                   "place a click, so on a fresh item the call can never isolate "
+                   "anything — it only tracks a mask the operator already seeded. "
+                   "Mode strings are 'F', 'B', 'BI'; long spellings like "
+                   "'Forward' are rejected.",
+        "recommended": "Treat CreateMagicMask as track-only: have the operator "
+                       "click the subject (Color page > Magic Mask palette) and "
+                       "then call it, or surface the HITL steps instead of a "
+                       "bare False. Verify isolation with a rendered frame "
+                       "(gallery_stills grab_and_export), never a thumbnail.",
+        "tags": ["ai", "magic-mask", "hitl", "silent-failure"],
+        "submit": "missing",
+        "mitigation": ["_magic_mask_hitl_result"],
+    },
+    {
+        "symbol": "TimelineItem.SetCDL (write-only, no GetCDL)",
+        "object": "TimelineItem",
+        "signature": "({NodeIndex, Slope, Offset, Power, Saturation}) -> bool",
+        "reality": "There is no GetCDL, so applied CDL values cannot be read "
+                   "back; the bool is the only signal and it returns False "
+                   "with no reason (missing node, still/generator item, values "
+                   "silently rejected). NodeIndex is 1-based (README line 6) "
+                   "and must not exceed Graph.GetNumNodes() — note "
+                   "TimelineItem.GetNumNodes is deprecated; the count lives on "
+                   "item.GetNodeGraph().",
+        "recommended": "Read item.GetNodeGraph().GetNumNodes() before SetCDL "
+                       "and diagnose a False against the node count and clip "
+                       "type. Prove the applied look with a rendered frame "
+                       "(gallery_stills grab_and_export or "
+                       "Project.ExportCurrentFrameAsStill), not the return "
+                       "value.",
+        "tags": ["color", "cdl", "readback", "silent-failure"],
+        "submit": "missing",
+        "mitigation": ["_cdl_node_preflight", "_cdl_failure_diagnosis"],
+    },
+    {
+        "symbol": "MediaPool.ImportTimelineFromFile (FCP7 XMEML video transitions render inert)",
+        "object": "MediaPool",
+        "signature": "(filePath, {importOptions}) -> Timeline",
+        "reality": "Video <transitionitem>s imported from an FCP7 XMEML land as "
+                   "real Sm2TiTransition elements that READ BACK through the "
+                   "item APIs but render INERT: the outgoing clip plays through "
+                   "the transition window and hard-cuts at its end. Measured on "
+                   "Studio 19.1.3.7 with both a plain Cross Dissolve and a Dip "
+                   "to Color Dissolve (midpoint frames byte-matched the "
+                   "outgoing clip; no blend, no dip). The same transition "
+                   "elements authored offline with a correct FieldsBlob render "
+                   "perfectly, and EDL-imported dissolves/wipes also render — "
+                   "the defect is specific to the XMEML import path's element "
+                   "construction.",
+        "recommended": "Do not trust an XMEML-imported timeline's transitions "
+                       "without a render probe at a junction midpoint. To "
+                       "conform an XMEML turnover with working transitions, "
+                       "route it through drt.assemble_from_interchange "
+                       "(format 'xml'), which authors render-verified "
+                       "dissolves, wipes, and the dissolve-family styles from "
+                       "the same <transitionitem> data.",
+        "tags": ["timeline", "import", "xmeml", "transition", "readback", "silent-failure"],
+        "submit": "bug",
+        "mitigation": ["drt.assemble_from_interchange"],
+    },
+    {
+        "symbol": "Timeline.Export EXPORT_DRT (drops timeline-item markers)",
+        "object": "Timeline",
+        "signature": "(filePath, EXPORT_DRT) -> bool",
+        "reality": "Item-level markers (clip locators) are not serialized into "
+                   "the exported .drt at all. They live in the project database "
+                   "as Sm2TiItemLockableBlob rows (same wire codec as timeline "
+                   "markers, BlobOwner = the item's DbId — located by byte "
+                   "search in a live Project.db), and readback via "
+                   "TimelineItem.GetMarkers is fine, but the export omits the "
+                   "blobs even after SaveProject — measured on Studio 19.1.3.7. "
+                   "Asymmetrically, ImportTimelineFromFile ACCEPTS an authored "
+                   "Sm2TiItemLockableBlob and the markers read back perfectly.",
+        "recommended": "Do not rely on .drt archives to carry clip markers. To "
+                       "deliver item markers in a .drt, author them offline "
+                       "(drt.assemble cuts[].markers writes the accepted blob); "
+                       "to preserve markers from a live timeline, read them via "
+                       "the marker API and re-author.",
+        "tags": ["timeline", "export", "drt", "markers", "silent-failure"],
+        "submit": "bug",
+        "mitigation": ["drt.assemble cuts[].markers"],
+    },
+    {
+        "symbol": "Timeline.Export EXPORT_DRT (clip, transition and pool-sequence field encodings)",
+        "object": "Timeline",
+        "signature": "(filePath, EXPORT_DRT) -> bool",
+        "reality": "Measured on a Studio 19.1.3.7 export of a 229-clip reel "
+                   "(E139). A SeqContainer clip (Sm2TiVideoClip / "
+                   "Sm2TiAudioClip) carries its record window as <Start> and "
+                   "<Duration> (frames, absolute), its SOURCE in-point as <In> "
+                   "(frames) — written EMPTY (<In/>) on every audio clip and on "
+                   "generator tails — <MediaFilePath>, <MediaStartTime> "
+                   "(seconds), <MediaFrameRate> as a 16-hex blob = one "
+                   "little-endian IEEE double + 8 pad bytes (24.0 = "
+                   "0000000000003840…), and <MediaTimemapBA>: tag byte 0x02 + "
+                   "one double (the media length in seconds) on a 100% clip, a "
+                   "keyed Sm2TimeMap opening 00000001… on a retimed clip and on "
+                   "generators — its KeyframesBA is the protobuf point form on "
+                   "that hand-conformed export, while every retime Resolve "
+                   "19.1.3.7 MAKES itself (XMEML import, UI speed change, EDL "
+                   "M2 freeze, speed ramp) writes the KEYED-DICT form (E144: "
+                   "keyframes {interp,YOut,YIn,Y,XOut,XIn,X} under keys "
+                   "'0','1',…; keyframe 0 at X=0 is the origin and its Y the "
+                   "source second the map starts on — 4.0 on a real ramp); "
+                   "both decode with the DRP library's decodeTimemap: "
+                   "the keyframe slope is the speed (0.79999 on all four "
+                   "retimed clips of a real reel = Premiere's 80 for the same "
+                   "cuts, srcOut = In + round(Duration × 0.8) matching "
+                   "Premiere's frame for frame), XMax 60000 with a zero slope "
+                   "is the freeze sentinel — a FREEZE at the source second the "
+                   "flat map holds, even when <In> is present: an XMEML import "
+                   "of a 100% clip came back with that flat map at Y=0 and In "
+                   "24, and its render is static at the source's frame 0 "
+                   "(E144, inter-frame change 0.02 vs 0.42 in the source) — "
+                   "Resolve's XMEML importer froze the clip silently; a "
+                   "negative slope is a reverse (a reversed tail leader). On a "
+                   "retimed clip <In> is RECORD-domain (E143): the map spans the "
+                   "whole source stretched by 1/speed and the clip windows into "
+                   "that, so the first source frame shown is In × speed — two "
+                   "timelines of the same reel carried the same 80% map with In "
+                   "52682 (bridge-authored: source 42145, Premiere's frame) and "
+                   "In 42145 (hand conform: source 33716, 8,429 frames early). An "
+                   "Sm2TiTransition sits in the same <Items> "
+                   "list as the clips with <Start>/<Duration> (its span), "
+                   "<PrettyType> (Cross Dissolve), <AlignmentType> and "
+                   "<Position>: type 2 centres the span on the cut, type 3 ends "
+                   "it at the cut (11/11 witnessed against the clip edges; the "
+                   "one-sided 8-frame fade-in is type 3 / Position 1). The "
+                   "container carries NO frame rate, start or resolution — they "
+                   "live in the pool folder's embedded Sm2Sequence: <FrameRate> "
+                   "(LE double blob), <MediaExtents> = two LE doubles, record "
+                   "start SECONDS then duration SECONDS (7192.0 → frame 172608 "
+                   "= 01:59:52:00 at 24), <Resolution> = two big-endian uint64, "
+                   "width then height.",
+        "recommended": "Read record timing from Start/Duration, source in from "
+                       "In (null when empty — do not fake 0 silently), fps and "
+                       "start from the pool sequence (frames = round(seconds × "
+                       "fps)); decode a keyed timemap to its speed (E140) and "
+                       "report a map the decoder cannot read as speed null "
+                       "rather than 100%. The "
+                       "parser exposes these and editorial.parse_interchange "
+                       "{format:'drt', content: PATH} walks one timeline into "
+                       "normalized events so two timeline versions diff through "
+                       "turnover_changelist (v19 vs v20 of a real reel: "
+                       "identical, 229 of 229 retained).",
+        "tags": ["timeline", "export", "drt", "interchange"],
+        "submit": "missing",
+        "mitigation": ["editorial.parse_interchange drt", "drt.parse"],
+    },
+    {
+        "symbol": "Timeline.Export EXPORT_OTIO (drops timeline markers)",
+        "object": "Timeline",
+        "signature": "(filePath, EXPORT_OTIO) -> bool",
+        "reality": "Timeline markers present and readable through the marker "
+                   "API do not appear in the exported .otio at all — the OTIO "
+                   "Marker schema exists and Resolve's importer reads it, but "
+                   "the exporter writes none (measured on Studio 19.1.3.7: two "
+                   "markers read back at frames 12/72; the export carried "
+                   "zero). Any marker-fidelity QC built on an OTIO re-export "
+                   "silently sees an unmarked timeline.",
+        "recommended": "Do not use EXPORT_OTIO to carry or verify markers. "
+                       "editorial.verify_roundtrip reports this case as "
+                       "`markersNotInExport` (honesty flag, not a failure); "
+                       "read markers through the marker API for fidelity "
+                       "checks, and author them offline via drt.assemble "
+                       "spec.markers when a .drt must carry them.",
+        "tags": ["timeline", "export", "otio", "markers", "silent-failure"],
+        "submit": "bug",
+        "mitigation": ["editorial.verify_roundtrip markersNotInExport"],
+    },
+    {
+        "symbol": "MediaPool.ImportTimelineFromFile EDL (drops BL fades)",
+        "object": "MediaPool",
+        "signature": "(filePath.edl, importOptions) -> Timeline",
+        "reality": "EDL dissolves involving the BL (black) reel are dropped "
+                   "silently on import (measured on Studio 19.1.3.7, E91): a "
+                   "CMX fade-in (zero-length BL cut + D event) vanishes "
+                   "wholesale — frame 0 renders at full brightness — and a "
+                   "fade-out to a BL leg imports the BL as a Solid Color "
+                   "generator but drops the dissolve, leaving a hard cut to "
+                   "black. Import succeeds; the importer authors dissolves "
+                   "normally between two real media clips. A related law: a "
+                   "hand-authored SINGLE-SIDED transition element (span at a "
+                   "lone clip head or tail, only one neighboring item) "
+                   "refuses to import entirely — Resolve creates no timeline.",
+        "recommended": "Conform EDLs with fades through "
+                       "drt.assemble_from_interchange: BL legs author as "
+                       "Solid Color generator elements and the fades as real "
+                       "clip-to-generator dissolves (render-verified: luma "
+                       "ramps 18->123 across a 24f fade-in and 123->16 "
+                       "across the fade-out, black tail holding 16). Audio "
+                       "BL fades (to silence) drop with a stated reason — "
+                       "there is no silence source to cross-fade against.",
+        "tags": ["edl", "import", "transitions", "fades", "silent-failure"],
+        "submit": "bug",
+        "mitigation": ["drt.assemble_from_interchange black-leg authoring"],
+    },
+    {
+        "symbol": "Timeline.Export EXPORT_EDL (video-only, reel AX, clip-name comments)",
+        "object": "Timeline",
+        "signature": "(filePath, EXPORT_EDL, EXPORT_NONE) -> bool",
+        "reality": "Resolve's CMX EDL writer (measured on Studio 19.1.3.7, "
+                   "E105) emits VIDEO events only — audio legs never appear; "
+                   "names every file source by the generic reel AX and carries "
+                   "the real names in `* FROM CLIP NAME:` / `* TO CLIP NAME:` "
+                   "comments; writes black legs as reel BL; places dissolve "
+                   "junctions at the CMX start-at-cut position (the overlap "
+                   "start, not the centered junction the timeline holds); and "
+                   "WRITES BL fades that its own EDL importer then drops. The "
+                   "FCP7 XML writer, by contrast, carries audio, writes "
+                   "transition-adjacent clip edges as -1 (the junction), and "
+                   "emits `speed` followed by `variablespeed` 0 in the same "
+                   "timeremap effect. AUDIO cross-fades are written the same way "
+                   "— a transitionitem on the audio track between -1-edged "
+                   "clipitems (measured E114); the OTIO writer emits them as a "
+                   "`Custom_Transition` with symmetric offsets on the Audio "
+                   "track.",
+        "recommended": "For round-trip QC prefer EXPORT_OTIO (carries audio, "
+                       "retimes as LinearTimeWarp/FreezeFrame, exact spans). "
+                       "When an EDL is the required deliverable, expect no "
+                       "audio (editorial.verify_roundtrip reports "
+                       "audioNotInExport) and resolve AX reels through the "
+                       "clip-name comments (parseEDL does). Use EXPORT_EDL — "
+                       "there is no EXPORT_CMX_3600 constant, and an unknown "
+                       "name reaches Export as a string that returns a bare "
+                       "False (timeline.export_timeline_checked now refuses "
+                       "it loudly).",
+        "tags": ["timeline", "export", "edl", "audio", "silent-failure"],
+        "submit": "missing",
+        "mitigation": ["editorial.verify_roundtrip audioNotInExport", "timeline.export_timeline_checked"],
+    },
+    {
+        "symbol": "ImportTimelineFromFile FCP7 XML generatoritem fillcolor (honoured; EXPORT_DRT blob layout)",
+        "object": "MediaPool",
+        "signature": "(filePath.xml) -> Timeline",
+        "reality": "Resolve's FCP7 XML importer HONOURS a generatoritem's "
+                   "`fillcolor` parameter (measured on Studio 19.1.3.7, E110): "
+                   "a Premiere-shaped Color Matte (effectid Color, category "
+                   "Matte) and a Solid Color generatoritem, both with "
+                   "<red>/<green>/<blue>/<alpha> 0..255 values, imported as "
+                   "Solid Color items and rendered Y81 U90 V240 (red) and "
+                   "Y41 U240 V110 (blue) — exact BT.601 limited-range values "
+                   "for a 640x360 timeline. EXPORT_FCP_7_XML writes the "
+                   "fillcolor back (same 0..255 channels). EXPORT_DRT carries "
+                   "the colour as a 55-byte <EffectFiltersBA> on the "
+                   "Sm2TiGenerator: 8-byte header (version 2, length 47), a "
+                   "fixed 20-byte prefix, a flag byte, then big-endian uint16 "
+                   "A R G B (0xffff = full) plus a pad word, then a second, "
+                   "black colour record; only the ARGB words differed between "
+                   "the red and blue captures. The default generator has an "
+                   "EMPTY EffectFiltersBA. The same importer does NOT carry a "
+                   "TRANSITION's parameters: a `Dip to Color Dissolve` "
+                   "transitionitem with a white and with a red `color` "
+                   "parameter imported as `Dip To Color Dissolve` elements "
+                   "whose 37-byte EffectFiltersBA were byte-identical "
+                   "(defaults), and the transition rendered inert (luma flat "
+                   "through its window, the E66 law) — the dip colour stays "
+                   "GUI-only on 19.1.3.7 (measured, E111). The writer emits "
+                   "a Solid Color's colour as the FxPlug parameter `input_1` "
+                   "(effectid FxPlugWrapper:C18E8B62_…), not `fillcolor` — an "
+                   "authored EffectFiltersBA colour came back exactly (white, "
+                   "128/64/191; E112). The OTIO writer CANNOT: EXPORT_OTIO "
+                   "emits a Solid Color as a Clip.2 named 'Solid Color' with a "
+                   "NULL media_reference, metadata {\"Resolve_OTIO\": {}} and a "
+                   "parameterless Transform effect — no colour anywhere "
+                   "(measured E117) — so only an XML re-export witnesses a "
+                   "generator colour (editorial.verify_roundtrip exportedFormat "
+                   "→ generatorColourNotInExport). Such an OTIO export DOES "
+                   "re-conform through drt.assemble_from_interchange (E118): the "
+                   "media-less generator clips walk as black legs and the "
+                   "clip→generator fade renders 124→16 — black, the colour "
+                   "having been lost by the writer. COMPOUND CLIPS: EXPORT_OTIO "
+                   "nests a compound as a Stack.1 inside the track (its "
+                   "source_range = the trim window into the compound; nested "
+                   "compounds nest Stacks recursively — measured E120 on a "
+                   "depth-2 timeline), while EXPORT_FCP_7_XML flattens the "
+                   "compound to a single media-less clipitem named after it "
+                   "(no inner content). editorial.parse_interchange flattens "
+                   "the OTIO Stacks into record time (fromCompound on each "
+                   "cut). EXPORT_DRT of the same timeline holds THREE "
+                   "SeqContainers (top + one per compound); a SeqContainer XML "
+                   "carries NO timeline name — its first <Name> is the first "
+                   "clip's — while MediaPool/Master/MpFolder.xml's "
+                   "Sm2MpTimelineClip / Sm2MpCompoundClip embed the "
+                   "<Sm2Sequence DbId> the container's track-level <Sequence> "
+                   "names (measured E127); the compound on the parent track is "
+                   "a plain Sm2TiVideoClip named after it with no MediaFilePath.",
+        "recommended": "Author fade-to-white / colour mattes by placing a "
+                       "Solid Color generator with that blob "
+                       "(drp-format placeGenerator `color`, drt.assemble "
+                       "elements[].color) — or carry an XMEML generatoritem "
+                       "fillcolor through editorial.parse_interchange; the "
+                       "bridge authors the coloured leg.",
+        "tags": ["xml", "import", "generator", "colour", "export", "drt"],
+        "submit": "missing",
+        "mitigation": ["drp-format placeGenerator color", "editorial.parse_interchange fillcolor", "drt.assemble_from_interchange"],
+    },
+    {
+        "symbol": "Premiere .prproj (2025, project Version 45) object graph — what a real file looks like",
+        "object": "editorial.parse_interchange / list_sequences (prproj)",
+        "signature": "(path.prproj) -> sequences/events",
+        "reality": "Measured on a real 130 MB colour turnover (E132): objects "
+                   "are defined in TWO id spaces — numeric ObjectID referenced "
+                   "by ObjectRef, and uuid ObjectUID referenced by ObjectURef — "
+                   "and Sequence, ClipProjectItem, MasterClip, Media, "
+                   "VideoClipTrack and AudioClipTrack are all UID-defined. A "
+                   "Sequence lists its tracks through <TrackGroups><TrackGroup>"
+                   "<Second ObjectRef> → VideoTrackGroup / AudioTrackGroup "
+                   "(a third DataTrackGroup is empty) → <TrackGroup><Tracks>"
+                   "<Track ObjectURef> → Video/AudioClipTrack → <ClipTrack>"
+                   "<ClipItems><TrackItems><TrackItem ObjectRef>. An item's "
+                   "record span sits under <ClipTrackItem><TrackItem> "
+                   "(Start/End ticks) and its source under ClipTrackItem.SubClip "
+                   "→ SubClip.Clip → VideoClip.Clip (InPoint/OutPoint, Source) → "
+                   "VideoMediaSource.MediaSource.Media (ObjectURef) → Media "
+                   "(FilePath / ActualMediaFilePath); SubClip.Name and "
+                   "MasterClip.Name are the fallbacks. A ZERO is written as "
+                   "ABSENCE (the counting leader at record 0 has End and no "
+                   "Start). Names are direct <Name> children. Legacy/synthetic "
+                   "files instead use ObjectID/ObjectRef throughout, "
+                   "<VideoTracks>/<AudioTracks> track lists, Start/End/InPoint/"
+                   "OutPoint on the item and Node/Properties names.",
+        "recommended": "Index both id spaces and follow both reference "
+                       "attributes; walk TrackGroups when present; read timing "
+                       "through the *TrackItem child; treat a missing Start/"
+                       "InPoint beside a present End/OutPoint as 0. With that, "
+                       "the turnover lists all 739 sequences and its reel walks "
+                       "335 events (it listed ZERO before). A NESTED SEQUENCE "
+                       "used as a clip has Clip.Source → VideoSequenceSource / "
+                       "AudioSequenceSource → SequenceSource.Sequence ObjectURef "
+                       "→ the nested Sequence (E133: 3607 such items in the "
+                       "reels project); parse_interchange flattens them through "
+                       "the clip\'s InPoint window with fromCompound. "
+                       "TRANSITIONS sit in a SEPARATE track list, "
+                       "ClipTrack.TransitionItems.TrackItems (E134): a "
+                       "Video/AudioTransitionTrackItem carries "
+                       "TransitionTrackItem.TrackItem{Start,End} (the span), "
+                       "DisplayName / MatchName (the effect), Alignment (ticks) "
+                       "and HasIncomingClip / HasOutgoingClip — false marks a "
+                       "fade from/to black or silence. MARKERS (E136): a "
+                       "sequence owns its markers through Sequence.MarkerOwner."
+                       "Markers → a Markers container → <Markers><Marker><Second "
+                       "ObjectRef> → a Marker object whose payload is a DVAMarker "
+                       "JSON string ({mMarkerID, mStartTime.ticks, mType, mName?, "
+                       "mComment?, mEndTime?}); clips own theirs the same way via "
+                       "Clip.MarkerOwner. Marker objects exist project-wide (1228 "
+                       "on the turnover) — only the owner chain says whose they are.",
+        "tags": ["prproj", "premiere", "interchange", "silent-failure"],
+        "submit": "missing",
+        "mitigation": ["editorial.parse_interchange prproj", "editorial.list_sequences"],
+    },
+    {
+        "symbol": "ProjectManager.CreateProject (discards an unsaved current project)",
+        "object": "ProjectManager",
+        "signature": "(projectName) -> Project",
+        "reality": "CreateProject replaces the CURRENT project with the new "
+                   "one. If the current project was never saved it is simply "
+                   "gone — no dialog headless, no error, and a later "
+                   "LoadProject of its name fails because the name existed "
+                   "only in memory (measured on Studio 19.1.3.7, E108: a "
+                   "project created via CreateProject with two imported "
+                   "timelines vanished when a media-template capture created "
+                   "its scratch project; the restore landed on a transient "
+                   "\"Untitled Project\" that is not in the project list "
+                   "either).",
+        "recommended": "SaveProject() before any CreateProject/LoadProject "
+                       "switch when the current project may be unsaved; the "
+                       "MCP's capture_media_template now does and refuses on a "
+                       "failed save.",
+        "tags": ["project", "lifecycle", "silent-failure", "headless"],
+        "submit": "missing",
+        "mitigation": ["media_pool.capture_media_template saves first", "project_manager.save"],
+    },
+    {
+        "symbol": "Timeline.Export EXPORT_FCP_7_XML (no pproTicksIn, -1 edges under transitions)",
+        "object": "Timeline",
+        "signature": "(filePath, EXPORT_FCP_7_XML, EXPORT_NONE) -> bool",
+        "reality": "Resolve's FCP7 XML writer (measured on Studio 19.1.3.7, "
+                   "E107, verbatim export kept as a fixture) emits NO "
+                   "pproTicksIn/pproTicksOut on any clipitem — the Premiere "
+                   "tick fields a Premiere-shaped oracle treats as the "
+                   "authoritative source position are simply absent, so a "
+                   "reader that requires them derives no source frame for "
+                   "ANY cut of a Resolve export. Every clipitem edge that "
+                   "sits under a transitionitem is written as -1 and means "
+                   "the transition's junction (span center for alignment "
+                   "center; the writer emitted `center` for every dissolve "
+                   "and fade authored centered), `out - in` is the record "
+                   "duration, and a -1 START edge's <in> is the source at the "
+                   "overlap start. With three centered transitions two "
+                   "equal-length clips both carry -1/-1 edges, so a reader "
+                   "must pair junctions in record order — the first pair "
+                   "that fits places both clips at the same position. Black "
+                   "legs are Solid Color generatoritems whose -1 edge "
+                   "resolves the same way.",
+        "recommended": "Read <in> as the literal source frame (Resolve reads "
+                       "and writes it that way), record-align it by the "
+                       "junction-minus-span-start offset on a -1 start, and "
+                       "walk -1/-1 clips with a record-order cursor. "
+                       "conform.snapshot ingest_xml and "
+                       "editorial.parse_interchange both do; the frame QC "
+                       "then samples each cut CLEAR of its transition "
+                       "windows (inside one the reference is a blend, or "
+                       "black for a fade).",
+        "tags": ["timeline", "export", "xml", "fcp7", "transitions", "silent-failure"],
+        "submit": "missing",
+        "mitigation": ["conform.snapshot ingest_xml", "editorial.parse_interchange", "conform.qc"],
+    },
+    {
+        "symbol": "Project.SetRenderSettings ExportSubtitle/SubtitleFormat (inert on 19.x)",
+        "object": "Project",
+        "signature": "({'ExportSubtitle': bool, 'SubtitleFormat': str}) -> bool",
+        "reality": "On Studio 19.1.3.7 the subtitle-delivery keys documented "
+                   "in the Resolve 21 API reference are accepted and fully "
+                   "inert: SetRenderSettings returns True for all three "
+                   "SubtitleFormat modes ('BurnIn', 'SeparateFile', "
+                   "'EmbeddedCaptions'), and the renders carry no burned-in "
+                   "pixels (frame-extract verified), no sidecar subtitle "
+                   "file, and no embedded caption track (stream-probe "
+                   "verified) — with the subtitle cues readback-verified on "
+                   "the timeline and the subtitle track enabled. Quirk: "
+                   "ExportSubtitle alone returns False; the pair returns "
+                   "True. All three outputs are stream-identical to a "
+                   "no-subtitle render.",
+        "recommended": "Do not trust a True return for subtitle delivery on "
+                       "a pre-21 host — verify the output (extract a frame "
+                       "for burn-in, list the target directory for a "
+                       "sidecar, ffprobe streams for embedded captions). On "
+                       "19.x subtitle export requires the UI render page. "
+                       "render.set_settings warns when these keys are set on "
+                       "a pre-21 host.",
+        "tags": ["render", "subtitle", "burn-in", "silent-failure", "version-gated"],
+        "submit": "bug",
+        "mitigation": ["render.set_settings warnings"],
+    },
+    {
+        "symbol": "Resolve.ValidateDCTL is sensitive to source layout",
+        "object": "Resolve",
+        "signature": "(dctlSource) -> str | None  (21.1+)",
+        "reality": "Reported by @legionsound (issue #207) from Studio 21.1.0.14 on "
+                   "macOS; NOT reproduced here (no 21.1 install). The documented "
+                   "success result is None. A minimal identity transform written "
+                   "across several lines — `__DEVICE__ float3 transform(...)` with "
+                   "the body on its own lines — validates (None). The SAME function "
+                   "collapsed onto one line consistently returns 'DCTL Error: main "
+                   "DCTL function does not have return value.', which is false: the "
+                   "return statement is there. A genuinely invalid source returns "
+                   "'cannot find main DCTL function.', so the validator does "
+                   "distinguish; it is the single-line layout it misreads. An "
+                   "earlier multi-line timeout did not reproduce after a Resolve "
+                   "restart with a 30-second limit. Nothing establishes a GPU "
+                   "compiler or render defect — this is the validator's parse, not "
+                   "the DCTL's execution. EncryptDCTL untested.",
+        "recommended": "Any wrapper around ValidateDCTL must pass the native "
+                       "diagnostic through verbatim and must not reflow or rewrite "
+                       "the user's source to dodge it; ship the multi-line identity "
+                       "fixture as the known-good control. A 'no return value' "
+                       "error on a one-line function is this quirk, not a missing "
+                       "return — re-run the validation with the function laid out "
+                       "across lines before believing it. This server's own "
+                       "`dctl validate` is a static, offline check (entry point, "
+                       "brace balance, float suffixes) and does not call "
+                       "ValidateDCTL at all. The separate `dctl validate_native` and "
+                       "granular `validate_dctl_native` now expose the native "
+                       "validator without changing source or diagnostics. Both "
+                       "interfaces were contributor-validated against the three "
+                       "fixtures on Studio 21.1.0.14; see "
+                       "resolve211-dctl-validation.md.",
+        "tags": ["dctl", "validation", "unreliable-return", "version-gated", "reported"],
+        "submit": "bug",
+    },
+    {
+        "symbol": "Project.StartRendering",
+        "object": "Project",
+        "signature": "(jobIds: list[str], isInteractiveMode=False) -> bool  (21.1 typed stub)",
+        "reality": "STATE-DEPENDENT RETURN. Reported by @legionsound (issue #207) "
+                   "from Studio 21.1.0.14 on macOS, 2026-09-09; NOT reproduced "
+                   "here (no 21.1 install). In one session, some freshly "
+                   "configured render jobs made StartRendering return False and "
+                   "remain Ready, while an identical job configured later in the "
+                   "same session started and completed. Official direct calls "
+                   "reproduced BOTH outcomes, so a False from one interface and a "
+                   "True from another in that sequence is not an interface "
+                   "difference. The trigger was not isolated; no root cause is "
+                   "established. The same session confirmed the two 21.1 "
+                   "RenderSettings keys the compound whitelist used to drop: "
+                   "UseUniqueFilenames=True gave queued filenames Resolve's "
+                   "'_V1-0001' suffix, and AudioFormat='wav' with LPCM produced "
+                   "complete 14-second stereo 48 kHz 24-bit WAVs whose decoded PCM "
+                   "matched byte for byte across both community interfaces.",
+        "recommended": "Treat the boolean as a hint in both directions. After "
+                       "start, read render(action='get_job_status') and "
+                       "render(action='verify_output') for the actual output file "
+                       "before reporting a render as running or done; a False "
+                       "with the job still Ready means nothing rendered. Do not "
+                       "auto-retry in a wrapper: the measured later success was a "
+                       "NEW identical job, not a retry of the same one, so a loop "
+                       "would hide the state it depends on. Surface the False and "
+                       "let the caller decide whether to re-queue.",
+        "tags": ["render", "unreliable-return", "state-dependent", "version-gated", "reported"],
+        "submit": "bug",
+        "issue": 207,
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+    },
+    {
+        "symbol": "Project settings presets mutated before the project's first SaveProject",
+        "object": "Project",
+        "signature": "SaveCurrentProjectSettingsAsNewPreset / UpdateProjectSettingsPreset / "
+                     "SetProjectSettingsPreset / DeleteProjectSettingsPreset (presetName) "
+                     "-> bool  (21.1+)",
+        "reality": "DESTROYS THE PROJECT ITSELF, NOT A GRADE, AND REPORTS SUCCESS "
+                   "THROUGHOUT. Reported by @legionsound (issue #207) from Studio "
+                   "21.1.0.14 on macOS, 2026-09-09; NOT reproduced here (no 21.1 "
+                   "install). On a NEW project that had never been saved: save a "
+                   "project-settings preset (SaveCurrentProjectSettingsAsNewPreset), "
+                   "change the timeline resolution, then update "
+                   "(UpdateProjectSettingsPreset), apply (SetProjectSettingsPreset) "
+                   "and delete (DeleteProjectSettingsPreset) the preset, then "
+                   "SaveProject and close. Every native call returned True. "
+                   "SQLite PRAGMA integrity_check on the project database still "
+                   "reported ok, but its Sm2MultiSysData table had ZERO rows, and "
+                   "LoadProject then failed with 'DaVinci Resolve failed to open "
+                   "project.' Reproduced twice, through community wrappers and "
+                   "through direct native calls. The control — the same sequence "
+                   "with one explicit SaveProject BEFORE any preset mutation — kept "
+                   "its Sm2MultiSysData row and reopened. Which single call in the "
+                   "sequence is responsible was not isolated, and preset "
+                   "Export/Import were not part of it, so do not assume any preset "
+                   "write is safe on an unsaved project. "
+                   "ProjectManager.GetProjectLastModifiedTime cannot serve as a "
+                   "'has this project been saved' guard: it returned None even for "
+                   "saved projects on the same build.",
+        "recommended": "Before ANY project-settings-preset write on 21.1, call "
+                       "ProjectManager.SaveProject() on the current project and "
+                       "require it to return True; never mutate presets on a "
+                       "project created in this session that has not been saved. "
+                       "Do not read the True returns, a clean integrity_check, or "
+                       "the absence of an error as evidence the project survived "
+                       "— the only proof is closing it and reloading it. A "
+                       "wrapper must not save silently on the caller's behalf "
+                       "(the first save is the caller's decision), so it should "
+                       "require an explicit assertion that the project has been "
+                       "saved, and refuse without one. If the project already "
+                       "holds work, back it up (export a .drp) before the first "
+                       "preset write.",
+        "tags": ["destructive", "unrecoverable", "project", "order-dependent",
+                 "silent-failure", "unreliable-return", "version-gated", "reported"],
+        "submit": "bug",
+        "issue": 207,
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+    },
+    # ── Measured on Studio 21.1.0.14, 2026-09-09 (trap-aware execution work) ──
+    {
+        "symbol": "TimelineItem.CopyGrades",
+        "object": "TimelineItem",
+        "signature": "(tgtTimelineItems) -> bool",
+        "reality": "REPLACES the target's grade wholesale; it does not merge. "
+                   "Measured by exporting a 33-point LUT from the target before "
+                   "and after: after the copy the target's LUT is byte-identical "
+                   "to the source's and differs from the grade the target had. "
+                   "Returns True while doing it. It creates NO grade version - "
+                   "GetVersionNameList is unchanged across the call - so the "
+                   "overwritten grade cannot be recovered.",
+        "recommended": "Never call this on clips carrying hand-work. Prove the "
+                       "targets are uniform first by exporting each one's LUT "
+                       "(Color page) and comparing bytes. If the prior grade has "
+                       "any value, call TimelineItem.AddVersion() first - the "
+                       "copy will not make a restore point for you.",
+        "tags": ["destructive", "unrecoverable", "grade", "no-version"],
+        "destroys_prior_work": True,
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+        "reconfirmed": "2026-09-13: independently re-measured on 21.1.0.14 by a "
+                       "second contributor running color_grade_live_probe. "
+                       "CopyGrades returned True; the target's exported grade "
+                       "became byte-identical to the source's (same digest on "
+                       "both); GetVersionNameList read ['Version 1'] before and "
+                       "after, so there is still no recovery version. This is the "
+                       "entry that makes acknowledge_trap refuse, so it is the one "
+                       "that most needed a second pair of hands.",
+    },
+    {
+        "symbol": "TimelineItem.ApplyGradeFromStill",
+        "object": "TimelineItem",
+        "reality": "Does not exist. There is no ApplyGradeFromStill on "
+                   "TimelineItem or on Graph in 21.1, and it is absent from the "
+                   "typed stubs. Code calling it raises AttributeError, and any "
+                   "wrapper that swallows that reports success for a grade it "
+                   "never applied.",
+        "recommended": "Use Graph.ApplyGradeFromDRX(path, gradeMode) against a "
+                       "'.drx' (gradeMode 0=no keyframes, 1=source-timecode "
+                       "aligned, 2=start-frame aligned).",
+        "tags": ["missing-method", "grade"],
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+    },
+    {
+        "symbol": "TimelineItem.ExportLUT",
+        "object": "TimelineItem",
+        "signature": "(exportType, path) -> bool",
+        "reality": "Gated on the Color page. Measured on all six pages: returns "
+                   "False from media, edit, fusion, fairlight and deliver, and "
+                   "True only from color. The refusal is a bare False with no "
+                   "reason. It does at least fail cleanly - no file is written "
+                   "on the failing pages, so there is no stale-file trap here.",
+        "recommended": "resolve.OpenPage('color') before the call and restore "
+                       "the prior page afterwards. Treat a False as 'you were on "
+                       "the wrong page' before suspecting the path.",
+        "tags": ["page-gated", "silent-failure", "lut"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+        "reconfirmed": "2026-09-13: independently re-measured on 21.1.0.14 by a "
+                       "second contributor. Returned True and wrote a file only "
+                       "from color; deliver, edit, fairlight, fusion and media all "
+                       "returned False and wrote nothing, with no stale files left "
+                       "behind on the failing pages.",
+    },
+    {
+        "symbol": "Timeline.DuplicateTimeline",
+        "object": "Timeline",
+        "signature": "(timelineName) -> Timeline",
+        "reality": "Silently moves the project's current-timeline pointer to the "
+                   "new duplicate. The return value is the duplicate and nothing "
+                   "signals that 'current' changed, so every subsequent mutation "
+                   "lands in the copy while the caller believes it is still "
+                   "editing the original.",
+        "recommended": "Capture GetCurrentTimeline() before the call and "
+                       "SetCurrentTimeline() back after it, checking the return "
+                       "- SetCurrentTimeline restores it and returns True. "
+                       "Never discard that boolean. "
+                       "src/utils/timeline_versioning.py:archive_current_timeline "
+                       "already does this and fails loudly if the restore fails.",
+        "tags": ["side-effect", "silent-failure", "timeline"],
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+        "reconfirmed": "2026-09-13: independently re-measured on 21.1.0.14 by a "
+                       "second contributor. The current-timeline pointer moved to "
+                       "the duplicate, and SetCurrentTimeline put it back.",
+    },
+    {
+        "symbol": "ProjectManager.ArchiveProject",
+        "object": "ProjectManager",
+        "signature": "(projectName, filePath, isArchiveSrcMedia=True, isArchiveRenderCache=True, isArchiveProxyMedia=False) -> bool",
+        "reality": "No scriptable call produces an archive. With source media and "
+                   "proxies off it returns False instantly and writes nothing, for an "
+                   "open or a closed project and with render cache on or off. With "
+                   "isArchiveSrcMedia or isArchiveProxyMedia on it creates an empty "
+                   "directory at the target and Resolve crashes (SIGSEGV) in the same "
+                   "second; the call comes back through the bridge as None and every "
+                   "later handle is dead. Four crashes, one of them in a Blackmagic "
+                   "Cloud library, share identical top stack frames in Fusion "
+                   "script-symbol teardown on the UI thread; a separate crash in the "
+                   "same session during DeleteProject/LoadProject had a different "
+                   "stack, so the signature belongs to the archive calls. Media-flag "
+                   "calls crashed 4 of 4, flags-off calls 0 of 5. A file already at the "
+                   "target survived every case byte for byte, including a crash, so "
+                   "the destination is never overwritten; unsaved work in the open "
+                   "project is what is lost. The native defaults turn source media on, "
+                   "so a default call crashes Resolve. Resolve logs nothing about the "
+                   "False returns.",
+        "recommended": "Keep isArchiveSrcMedia and isArchiveProxyMedia off unless you "
+                       "have verified the build, and save every open project first. "
+                       "Treat False as 'nothing archived', not as a path problem: a "
+                       ".dra and a folder-style path fail identically. Archive from "
+                       "the Project Manager UI when you need a real archive.",
+        "tags": ["crash", "unreliable-return", "silent-failure", "project", "reported"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 21.1.0.14",
+        "measured": "2026-09-14 on a disposable local project with one synthetic "
+                    "clip, one isolated call per case: all flags off (open project) "
+                    "False; all off (closed) False; render cache only False; source "
+                    "media None + crash + empty dir; proxy media None + crash + empty "
+                    "dir; unrelated file at target with flags off False, file "
+                    "byte-identical; populated directory at target with flags off "
+                    "False, untouched; source media onto an existing file None + "
+                    "crash, file byte-identical. 19.1.3.7 (mode matrix 2026-08-02, "
+                    "GUI and headless): False for .dra and folder paths, flags off.",
+        "mitigation": ["project_manager.archive", "project_manager.safe_project_archive",
+                       "archive_project"],
+    },
+    {
+        "symbol": "Tool.AddModifier",
+        "object": "Fusion Tool",
+        "signature": "(inputName, modifierRegID) -> bool",
+        "reality": "The second argument is the modifier's REGISTRY ID, not its "
+                   "display name. On a TextPlus StyledText input, "
+                   "AddModifier('StyledText', 'Follower') and 'TextFollower' return "
+                   "False and attach nothing; 'StyledTextFollower' returns True, "
+                   "creates a tool named Follower1 of that ID and connects it to the "
+                   "input. Spline modifiers already go by registry ID (BezierSpline, "
+                   "Path). Through the Lua bridge the bool is not reliable evidence; "
+                   "the input's connected-output readback is.",
+        "recommended": "Pass the registry ID. fusion_comp add_modifier maps 'Follower' "
+                       "to 'StyledTextFollower', verifies by readback and returns the "
+                       "created modifier tool so it can be driven with set_input / "
+                       "add_keyframe (Delay for a per-character stagger).",
+        "tags": ["fusion", "naming", "silent-failure"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-09-19 on a disposable timeline: "
+                    "InsertFusionCompositionIntoTimeline, AddTool('TextPlus'), then "
+                    "AddModifier('StyledText', X) for X in Follower / "
+                    "StyledTextFollower / TextFollower, with a GetToolList diff and "
+                    "StyledText.GetConnectedOutput().GetTool() readback after each; "
+                    "only StyledTextFollower attached (new tool Follower1).",
+        "mitigation": ["fusion_comp.add_modifier", "fusion_comp.add_keyframe"],
+    },
+    {
+        "symbol": "Tool.AddModifier (NestControl inputs)",
+        "object": "Fusion Tool",
+        "signature": "(inputName, modifierRegID) -> bool",
+        "reality": "Some inputs GetInputList() returns are not values at all: those whose "
+                   "INPID_InputControl attribute is 'NestControl' (INPB_Passive true) are "
+                   "the fold-down group headers the Fusion UI draws. AddModifier returns "
+                   "False for them on every modifier type, and assigning at a time sets "
+                   "nothing. Measured on TextPlus Softness1 and on the text Follower's "
+                   "TransformSize, Softness1 and Size1. The controls a header folds are "
+                   "the next INPI_LabelControl_NumInputs entries in GetInputList() order "
+                   "(Softness1 -> SoftnessX1, SoftnessY1, SoftnessOnFillColorToo1, "
+                   "SoftnessGlow1, SoftnessBlend1; TransformSize -> Line/Word/Character "
+                   "Size X and Y), and those take a BezierSpline normally.",
+        "recommended": "Keyframe the folded controls, never the header. fusion_comp "
+                       "add_keyframe and add_modifier refuse a nest control with "
+                       "FUSION_INPUT_IS_NEST_CONTROL and list its members.",
+        "tags": ["fusion", "silent-failure", "naming"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-09-19 on a disposable timeline: Follower via add_modifier, then "
+                    "add_keyframe on TransformSize / Softness1 (FUSION_ADD_MODIFIER_FAILED, "
+                    "raw AddModifier False for BezierSpline, Path, TextScramble) versus "
+                    "Size / Opacity1 / Delay / SoftnessX1 / SoftnessY1 / SizeX1 / "
+                    "CharacterSizeX (BezierSpline attached); TextPlus Softness1 refused too. "
+                    "GetAttrs diff: INPID_InputControl NestControl vs SliderControl, "
+                    "INPB_Passive true, INPI_LabelControl_NumInputs 6 / 5 / 2.",
+        "mitigation": ["fusion_comp.add_keyframe", "fusion_comp.add_modifier"],
+    },
+    {
+        "symbol": "Project.ExportCurrentFrameAsStill (frame-accurate capture)",
+        "object": "Project",
+        "signature": "(filePath) -> Bool",
+        "reality": "After Timeline.SetCurrentTimecode and a timecode read-back, it "
+                   "writes the viewer's processed frame (grade, Fusion, titles) at "
+                   "full timeline resolution: 3840x2160 in about 0.2 s, on every "
+                   "call, on a real project where the one-frame render route "
+                   "failed on every call with AddRenderJob returning nothing. It "
+                   "needs no page switch, no Gallery panel and no render settings, "
+                   "so there is no project state to put back. The image format "
+                   "follows the file extension. Not measured: whether a subtitle "
+                   "track is burned in. The Media and Fusion pages report no "
+                   "timeline playhead, so a named frame cannot be sought there.",
+        "recommended": "Use it for frame evidence: timeline_frame capture "
+                       "(quality='frame', the default) seeks, reads the playhead "
+                       "back BY FRAME before exporting (a True from "
+                       "SetCurrentTimecode that did not move has been measured), "
+                       "reads it again after (a moving playhead means the still "
+                       "is some other frame), and restores it. Keep the "
+                       "single-frame render (quality='render') for when it is "
+                       "asked for.",
+        "tags": ["frame-capture", "timeline", "readback"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "measured": "2026-10-20/21, a 16-clip conform session on a real project; "
+                    "the render route failed every time, this call worked every time.",
+        "mitigation": ["_playhead_frame_export", "_seek_and_confirm"],
+    },
+    {
+        "symbol": "TimelineItem.SetProperty (Inspector-keyframed property)",
+        "object": "TimelineItem",
+        "signature": "(propertyKey, propertyValue) -> Bool",
+        "reality": "On a clip that carries Edit-page (Inspector) keyframes for a "
+                   "transform property, as clips from an AAF import can, "
+                   "SetProperty('ZoomX', v) returns True and GetProperty reads v "
+                   "back, but the rendered frame never changes: the keyframes "
+                   "win at render time. Nothing in the return or the readback "
+                   "says so. On 19.x it cannot be detected or fixed from the API "
+                   "either: dir() of a live TimelineItem lists no keyframe "
+                   "methods (GetKeyframeCount, AddKeyframe and the rest are "
+                   "absent, and not in the scripting README), so the attribute "
+                   "is None and a call dies as \"'NoneType' object is not "
+                   "callable\".",
+        "recommended": "Prove a transform with frames, never with the return or "
+                       "the readback. timeline_item probe_keyframe_override "
+                       "exports the frame twice (null control), nudges the "
+                       "property, exports again and restores it; verdict "
+                       "'override' means keyframes are winning. Then remove them "
+                       "in the Inspector, or rebuild the item from the Media Pool "
+                       "(timeline replace_source_range re-appends it; a fresh "
+                       "append should carry no Inspector keyframes, which is not "
+                       "yet verified by render). The timeline_item keyframe "
+                       "actions return KEYFRAME_API_UNAVAILABLE on builds without "
+                       "the methods.",
+        "tags": ["silent-failure", "unreliable-return", "keyframes", "transform",
+                 "timeline", "missing-method"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_timeline_item_probe_keyframe_override",
+                       "_timeline_item_keyframe_api_missing"],
+    },
+    {
+        "symbol": "Timeline.DeleteClips (locked track)",
+        "object": "Timeline",
+        "signature": "([TimelineItem], ripple) -> bool",
+        "reality": "On a locked track DeleteClips returns a bare False and "
+                   "deletes nothing, with nothing to say the lock is why. The "
+                   "lock does not stop SetProperty: transform and other property "
+                   "writes on items of the same locked track still succeed, so a "
+                   "property edit that worked is no evidence the track is "
+                   "unlocked. Separate from the Edit-page gate in 'Timeline."
+                   "DeleteClips (requires the Edit page; flaky first attempt)'.",
+        "recommended": "Read Timeline.GetIsTrackLocked for every track the "
+                       "targets sit on before deleting. timeline delete_clips "
+                       "refuses with TRACK_LOCKED naming the tracks; "
+                       "replace_source_range unlocks only with unlock_track=true "
+                       "and locks the track again afterwards; media_pool "
+                       "append_to_timeline names locked target tracks in its "
+                       "failure.",
+        "tags": ["silent-failure", "timeline", "edit", "track-lock"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_timeline_locked_tracks", "_track_locked_refusal"],
+    },
+    {
+        "symbol": "TimelineItem Pan / Tilt / ZoomX / ZoomY (Edit Inspector transform units)",
+        "object": "TimelineItem",
+        "signature": "GetProperty/SetProperty('Pan'|'Tilt'|'ZoomX'|'ZoomY', value)",
+        "reality": "Zoom is relative to the FITTED image, not the source: with "
+                   "input scaling 'scale entire image to fit' the clip is first "
+                   "fitted inside the timeline frame, and ZoomX 1.0 is that "
+                   "fitted size. Pan and Tilt are not timeline pixels either: "
+                   "Pan moves the image Pan x fittedW / timelineW pixels and "
+                   "Tilt moves it Tilt x fittedH / timelineH pixels, +Tilt up. "
+                   "Measured: a 720x1280 portrait clip in a 4096x1716 timeline "
+                   "fits at 965x1716, and Pan -500 moved it 117 px left (500 x "
+                   "965 / 4096 = 117.8). The 'Pan = timeline pixels' rule of "
+                   "thumb holds only when fittedW = timelineW, i.e. a clip whose "
+                   "aspect is at least as wide as the timeline's. Not measured: "
+                   "whether a Zoom other than 1.0 changes the Pan/Tilt scale, "
+                   "and the fill/stretch/crop scaling modes.",
+        "recommended": "Convert pixel offsets with the fitted size: Pan = px x "
+                       "timelineW / fittedW, Tilt = px_up x timelineH / fittedH. "
+                       "timeline_item set_transform takes pan_px / tilt_px and "
+                       "does this for scale-to-fit (or with fitted_width/"
+                       "fitted_height given), reporting the factors it used.",
+        "tags": ["transform", "units", "timeline", "edit"],
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_edit_transform_pixel_units"],
+    },
+    {
+        "symbol": "Resolve.OpenPage (during playback)",
+        "object": "Resolve",
+        "signature": "(pageName) -> Bool",
+        "reality": "With playback engaged, a visit to the Color page followed by "
+                   "a page/playhead restore (resolve_control restore_state) "
+                   "timed out, and from then on EVERY scripting call hung, "
+                   "including a brand-new scriptapp() connection: Resolve's main "
+                   "thread was stuck in a viewer render loop until playback was "
+                   "dealt with in the GUI. The 19.x scripting API has no "
+                   "transport control (no Play, Stop or IsPlaying), so a script "
+                   "can neither stop playback first nor ask whether it is "
+                   "running.",
+        "recommended": "Detect playback by reading Timeline.GetCurrentTimecode "
+                       "twice ~0.2 s apart; a playhead that moved means the "
+                       "transport is running. resolve_control open_page / "
+                       "restore_state, gallery_stills grab_and_export and the "
+                       "page-switching timeline_frame routes refuse with "
+                       "PLAYBACK_ACTIVE (allow_during_playback=true overrides). "
+                       "Stop playback in the GUI (Space or K) before retrying.",
+        "tags": ["hang", "page-dependent", "playback", "missing-method"],
+        "submit": "bug",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_playback_refusal"],
+    },
+    {
+        "symbol": "Timeline slip / trim of an existing item (no API on 19.x)",
+        "object": "Timeline",
+        "reality": "There is no call to slip an item's source range or trim its "
+                   "edges in place: no SetProperty key moves the source in-point "
+                   "and no Timeline method takes a new range. The only route is "
+                   "to delete the item and append the new range at the same "
+                   "record frame, which loses its grade, transform, crop and "
+                   "composite unless they are carried over by hand. With a "
+                   "source rate different from the timeline's, the appended "
+                   "length can come out a frame off (the AppendToTimeline "
+                   "mixed-fps floor) and needed a corrected endFrame and a "
+                   "second append.",
+        "recommended": "timeline replace_source_range: append the new range on a "
+                       "temporary track at the same record frame, CopyGrades "
+                       "onto it, carry transform/crop/composite/scaling, delete "
+                       "the original, append the final copy on the original "
+                       "track, CopyGrades from the temporary copy, re-apply the "
+                       "properties, delete the temporary copy, restore the track "
+                       "lock. Start, end and duration are verified exactly; an "
+                       "endFrame that lands a frame off is corrected and retried.",
+        "tags": ["missing-method", "timeline", "edit", "mixed-fps"],
+        "submit": "missing",
+        "verified_on": "DaVinci Resolve Studio 19.1.3.7",
+        "mitigation": ["_timeline_replace_source_range_impl"],
+    },
+    {
+        "symbol": "BezierSpline.SetKeyFrames (handle coordinates)",
+        "object": "Fusion BezierSpline",
+        "signature": "(keyframes, replace) -> None",
+        "reality": "A key's LH/RH handles are OFFSETS from that key, {1: dTime, 2: dValue}, "
+                   "not absolute (time, value) points. GetKeyFrames() reads them back the "
+                   "same way: Fusion's own auto-created first key returns RH {1: 2.0, "
+                   "2: -0.333} for a key at frame 0 easing toward the next one. Absolute "
+                   "coordinates are accepted without complaint and read back verbatim, so "
+                   "nothing flags the mistake; the curve is simply wrong. Measured with keys "
+                   "0 -> 1 at frames 10 -> 20: flat handles written relative ({3, 0} / "
+                   "{-3, 0}) sample 0, 0.113, 0.5, 0.887, 1 at frames 10/12/15/18/20, a clean "
+                   "ease-in-out; the same intent written absolute ({13, 0} / {17, 1}) "
+                   "samples 0, 0.015, 0.089, 0.217, 1. A whip authored with absolute handles "
+                   "moved the wrong way (0.5 -> 0.56) before snapping to its end value.",
+        "recommended": "Write handles relative to their key: RH = {segment * k, 0} and "
+                       "LH = {-segment * k, 0} gives a flat-tangent ease, where k is the handle "
+                       "length as a fraction of the segment (0.33 is a standard ease, 0.6 to "
+                       "0.75 an expo-like snap). Prove a curve by sampling "
+                       "tool.GetInput(name, frame) at a few frames, not by reading the keys "
+                       "back.",
+        "tags": ["fusion", "keyframe", "silent-failure", "units"],
+        "verified_on": "DaVinci Resolve Studio 21.0.2.4",
+        "measured": "2026-10-26 on a Fusion composition clip: BezierSpline keyed 10 -> 20 "
+                    "with relative vs absolute flat handles, connected to Blur YBlurSize, "
+                    "sampled with GetInput at frames 10/12/15/18/20; whip Transform Center "
+                    "via XYPath confirmed in rendered frames.",
+    },
+    {
+        "symbol": "BezierSpline attach (stray key at the current time)",
+        "object": "Fusion Tool input / BezierSpline",
+        "signature": "tool.AddModifier(input, 'BezierSpline') | tool[input] = comp.BezierSpline()",
+        "reality": "Connecting an EMPTY spline to an input, by either route, adds a key at "
+                   "the comp's current time holding the input's old value. Keys set "
+                   "afterwards are added next to it, and SetKeyFrames(keys, True) does not "
+                   "remove it despite the replace flag. Measured with CurrentTime 0: "
+                   "AddModifier then input[10] = 5, input[20] = 9 left keys [0, 10, 20] with "
+                   "1.0 (the old value) at frame 0, so the value drifts from 1.0 before the "
+                   "first intended key instead of holding. The stray key can be deleted with "
+                   "spline.DeleteKeyFrames(time) once other keys exist; deleting it while it "
+                   "is the only key does nothing. A spline that already has keys when it is "
+                   "connected gets no extra key.",
+        "recommended": "Build the spline first and connect it last: s = comp.BezierSpline(); "
+                       "s.SetKeyFrames(keys, True); tool[input] = s. When the spline is "
+                       "already attached, delete the stray key (DeleteKeyFrames(time)) after "
+                       "the intended keys are written, then confirm with GetKeyFrames(). "
+                       "fusion_comp add_keyframe does this itself: its first call on an "
+                       "input deletes the stray key, reports it as removed_stray_keys, and "
+                       "returns stray_keys_remaining plus a warning if it survives.",
+        "tags": ["fusion", "keyframe", "silent-failure"],
+        "mitigation": ["fusion_comp.add_keyframe", "_fusion_remove_stray_keys"],
+        "verified_on": "DaVinci Resolve Studio 21.0.2.4",
+        "measured": "2026-10-26 on a Fusion composition clip (CurrentTime 0), on a Blur: "
+                    "AddModifier + two indexed writes -> keys [0, 10, 20]; empty spline "
+                    "connected then SetKeyFrames(replace=True) -> [0, 10, 20]; "
+                    "DeleteKeyFrames(0.0) then -> [10, 20]; spline keyed before connect -> "
+                    "[10, 20].",
+    },
+
 ]
 
 
@@ -2119,3 +4265,83 @@ def submittable_limitations() -> Dict[str, List[Dict[str, Any]]]:
         if kind in groups:
             groups[kind].append(e)
     return groups
+
+
+# ── Action → Resolve symbol registry ─────────────────────────────────────────
+#
+# Which Resolve symbols a compound (tool, action) actually calls. Used to push
+# the relevant fact to the caller at the moment of the call instead of waiting
+# for someone to think to query this file.
+#
+# Every mapping is declared explicitly and matched by exact symbol equality.
+# Substring or fuzzy matching is forbidden here for the reason given in
+# `server._setting_limitation`: attaching an unrelated explanation to a call
+# reads as a diagnosis, and a wrong diagnosis is worse than none. A guard
+# (`tests/test_action_symbol_registry.py`) asserts every symbol named below is a
+# real API_TRUTH entry and every action is a real handler.
+ACTION_SYMBOLS: Dict[Tuple[str, str], List[str]] = {
+    ("timeline_item_color", "copy_grades"): ["TimelineItem.CopyGrades"],
+    ("timeline_item_color", "safe_copy_grade"): ["TimelineItem.CopyGrades"],
+    ("timeline_item_color", "bulk_match_to_hero"): ["TimelineItem.CopyGrades"],
+    ("timeline", "apply_look_to_items"): ["TimelineItem.CopyGrades"],
+    ("timeline_item_color", "export_lut"): ["TimelineItem.ExportLUT"],
+    ("timeline_item_color", "safe_export_lut"): ["TimelineItem.ExportLUT"],
+    ("graph", "apply_grade_from_drx"): [
+        "Graph.ApplyGradeFromDRX (timeline graph, empty pTrackVer)",
+        "Graph.ApplyGradeFromDRX (grade lands in another graph)",
+    ],
+    ("timeline_item_color", "safe_apply_drx"): [
+        "Graph.ApplyGradeFromDRX (timeline graph, empty pTrackVer)",
+        "Graph.ApplyGradeFromDRX (grade lands in another graph)",
+    ],
+    ("timeline", "duplicate"): ["Timeline.DuplicateTimeline"],
+    ("project_manager", "archive"): ["ProjectManager.ArchiveProject"],
+    ("fusion_comp", "add_modifier"): ["Tool.AddModifier", "Tool.AddModifier (NestControl inputs)"],
+    ("fusion_comp", "add_keyframe"): [
+        "Tool.AddModifier (NestControl inputs)",
+        "BezierSpline attach (stray key at the current time)",
+    ],
+    ("project_manager", "safe_project_archive"): ["ProjectManager.ArchiveProject"],
+    ("render", "start"): ["Project.StartRendering"],
+    ("resolve_control", "set_high_priority"): [
+        "Resolve.SetHighPriority (write-only; irreversible before 21.1)",
+    ],
+}
+
+
+def _entry_for_symbol(symbol: str) -> Optional[Dict[str, Any]]:
+    """The single entry whose `symbol` is exactly `symbol`."""
+    for entry in API_TRUTH:
+        if entry.get("symbol") == symbol:
+            return entry
+    return None
+
+
+def traps_for(tool: str, action: str) -> List[Dict[str, Any]]:
+    """Verified facts for the symbols this (tool, action) actually calls.
+
+    Exact matches only — an action with no declared mapping returns nothing
+    rather than guessing.
+    """
+    out: List[Dict[str, Any]] = []
+    for symbol in ACTION_SYMBOLS.get((tool, action), ()):
+        entry = _entry_for_symbol(symbol)
+        if entry is not None:
+            out.append(entry)
+    return out
+
+
+def trap_notice(entry: Dict[str, Any]) -> Dict[str, str]:
+    """The compact push form: what it does, what to do instead.
+
+    Deliberately three fields. A full entry carries signature, tags, submit
+    status and mitigation lists that cost tokens on every single call and tell
+    the caller nothing they can act on at the callsite. Response weight is a
+    real cost on long grading sessions, so the push stays small and the full
+    entry stays one `resolve_control(action="api_truth")` away.
+    """
+    return {
+        "symbol": entry.get("symbol", ""),
+        "reality": entry.get("reality", ""),
+        "recommended": entry.get("recommended", ""),
+    }

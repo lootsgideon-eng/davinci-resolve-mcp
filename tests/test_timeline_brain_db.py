@@ -6,6 +6,7 @@ No Resolve required.
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -224,6 +225,95 @@ class ConcurrencyHardening(unittest.TestCase):
             "SELECT 1 FROM timeline_versions WHERE timeline_name='Concurrent'"
         ).fetchone()
         self.assertIsNotNone(row, msg="row didn't land after busy retry")
+
+
+class ConnectionCacheKeying(unittest.TestCase):
+    """The cache must key on the resolved DB path, not the caller's spelling.
+
+    `close()` exists so a caller can let go of the DB before deleting the root
+    it lives in. It pops by key, so if two spellings of one root produce two
+    keys, `close()` silently releases nothing -- and on macOS that is the
+    default case, because every temp root under /var/folders is reached through
+    a symlink while `media_analysis` realpath's the root before using it.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="brain_db_keying_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(timeline_brain_db.close_all)
+        self.real = os.path.join(os.path.realpath(self.tmp), "project")
+        os.makedirs(self.real, exist_ok=True)
+        link = os.path.join(self.tmp, "via-symlink")
+        try:
+            os.symlink(self.real, link)
+        except OSError as exc:
+            # Windows grants symlink creation only with Developer Mode or the
+            # SeCreateSymbolicLinkPrivilege (WinError 1314); the aliasing
+            # under test cannot be set up without one.
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+        self.aliased = link
+
+    def test_one_root_two_spellings_is_one_connection(self):
+        a = timeline_brain_db.connect(self.real)
+        b = timeline_brain_db.connect(self.aliased)
+        self.assertIs(a, b, "a symlinked spelling opened a second connection to one file")
+
+    def test_close_releases_a_connection_opened_under_another_spelling(self):
+        timeline_brain_db.connect(self.aliased)
+        timeline_brain_db.close(self.real)
+        # Compare resolved, not as spelled: with the keys unnormalised the
+        # stale entry is still there under the symlinked spelling, and a
+        # literal key comparison would not see it.
+        target = os.path.realpath(timeline_brain_db.db_path_for_project(self.real))
+        still_open = [
+            key for key in timeline_brain_db._CONNECTIONS
+            if os.path.realpath(key) == target
+        ]
+        self.assertEqual(
+            still_open, [],
+            msg="close() left the connection it was called to release",
+        )
+
+
+class LegacyCodePageLogging(unittest.TestCase):
+    """Log messages must survive a handler whose stream is a legacy code page.
+
+    A StreamHandler bound to a cp1256 stream (Windows console code page 720,
+    as in the bug report) raises UnicodeEncodeError on a character that code
+    page lacks. logging swallows it into a "--- Logging error ---" traceback
+    on stderr and carries on, so the symptom is noise repeated once per
+    migration step rather than a crash — easy to ship and hard to notice.
+
+    U+2192 RIGHTWARDS ARROW is not in cp1256; U+2014 EM DASH is. That is why
+    only the migration message could raise. Keeping logger call sites inside
+    cp1256 keeps the invariant simple: if the character set survives the
+    narrowest code page this project runs on, it survives the rest.
+    """
+
+    def test_logger_call_sites_are_legacy_code_page_safe(self):
+        import io
+        import re
+
+        path = timeline_brain_db.__file__
+        offenders = []
+        for number, line in enumerate(io.open(path, encoding="utf-8"), 1):
+            stripped = line.strip()
+            if not re.match(r"^logger\.(debug|info|warning|warn|error|exception|critical)\(", stripped):
+                continue
+            for char in stripped:
+                if ord(char) < 128:
+                    continue
+                try:
+                    char.encode("cp1256")
+                except UnicodeEncodeError:
+                    offenders.append(f"{path}:{number} {char!r} (U+{ord(char):04X})")
+                    break
+        self.assertEqual(
+            offenders, [],
+            msg="these logger call sites contain a character cp1256 cannot encode; "
+                "logging will print a '--- Logging error ---' traceback instead of "
+                "the message on such a console:\n" + "\n".join(offenders),
+        )
 
 
 if __name__ == "__main__":

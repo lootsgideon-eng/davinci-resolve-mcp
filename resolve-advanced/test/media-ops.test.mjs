@@ -70,12 +70,60 @@ test('relink_manifest: longest-prefix wins, missing target stays offline', () =>
   assert.deepEqual(r.unmapped, ['/unmapped/x.mov']);
 });
 
+test('relink_manifest: a $ in the target prefix is kept as typed', () => {
+  // The prefix used to go through String.replace as a replacement string, so
+  // `$$` became `$` and `$&` became the matched source prefix.
+  const r = relinkManifest(['/old/vol/A001C001.mov'], [{ from: '/old/vol', to: '/new/Spot $$ 30s $&' }], { checkExists: false });
+  assert.equal(r.relinkable[0].to, '/new/Spot $$ 30s $&/A001C001.mov');
+});
+
 test('rename_plan REFUSES camera originals and flags collisions', () => {
   const r = renamePlan(['A001C001.mov', 'interview_wide.mov', 'interview_cu.mov'], { find: 'interview_.*', replace: 'EP012_INT.mov' });
   const cam = r.plan.find((p) => p.from === 'A001C001.mov');
   assert.equal(cam.action, 'refuse-camera-original');
   // Both interviews map to the same target → collision.
   assert.equal(r.collisions, 2);
+});
+
+test('rename_plan flags a target a name in the set keeps', () => {
+  // The refusal protects the camera original; the plan must not then propose
+  // renaming another file onto it.
+  const r = renamePlan(['A001_C001.mov', 'dailies_A001_C001.mov'], { find: 'dailies_', replace: '' });
+  assert.equal(r.plan.find((p) => p.from === 'A001_C001.mov').action, 'refuse-camera-original');
+  assert.equal(r.plan.find((p) => p.from === 'dailies_A001_C001.mov').action, 'collision');
+  assert.equal(r.collisions, 1);
+  assert.equal(r.renameCount, 0);
+  // Same for a name the find leaves alone.
+  const n = renamePlan(['shot_b.mov', 'b.mov'], { find: 'shot_', replace: '' });
+  assert.equal(n.plan.find((p) => p.from === 'shot_b.mov').action, 'collision');
+  assert.equal(n.collisions, 1);
+});
+
+test('rename_plan treats names differing only in case or Unicode form as one file', () => {
+  // macOS (default APFS) and Windows file systems ignore case, and APFS ignores Unicode
+  // normalization: renaming onto `A001.mov` overwrites `a001.mov`.
+  const r = renamePlan(['take_A.mov', 'a.mov'], { find: 'take_', replace: '' });
+  assert.equal(r.plan.find((p) => p.from === 'take_A.mov').action, 'collision');
+  assert.equal(r.collisions, 1);
+  const nfd = 'cafe\u0301.mov'; // é as e + combining accent
+  const u = renamePlan(['x_caf\u00e9.mov', nfd], { find: 'x_', replace: '' });
+  assert.equal(u.plan.find((p) => p.from === 'x_caf\u00e9.mov').action, 'collision');
+  // A case-only rename of one file is its own target, not a collision.
+  const c = renamePlan(['clip.MOV'], { find: 'MOV$', replace: 'mov' });
+  assert.equal(c.plan[0].action, 'rename');
+  assert.equal(c.collisions, 0);
+  // On a case-sensitive volume the caller can say so.
+  const s = renamePlan(['take_A.mov', 'a.mov'], { find: 'take_', replace: '', caseSensitive: true });
+  assert.equal(s.plan.find((p) => p.from === 'take_A.mov').action, 'rename');
+  assert.equal(s.caseSensitive, true);
+  assert.equal(r.caseSensitive, false);
+});
+
+test('reel_normalize flags a reel already at its normalized name', () => {
+  const r = reelNormalize(['card1', 'CARD001']);
+  assert.equal(r.plan.find((p) => p.from === 'card1').action, 'collision');
+  assert.equal(r.collisions, 1);
+  assert.equal(r.normalizeCount, 0);
 });
 
 test('reel_normalize uppercases and zero-pads', () => {
@@ -147,6 +195,24 @@ test('sync pairs picture↔sound by TC and flags MOS + drift on long takes', () 
   assert.equal(pair.offsetFrames, 5);
   assert.equal(pair.drift.flagged, true, 'long-take drift flagged');
   assert.ok(r.mos.some((m) => m.id === 'P2'));
+});
+
+test('sync compares timecode across clips of different frame rates', () => {
+  // 24fps picture, sound recorder at 30fps TC: same start, same 10 s.
+  const r = syncByTC([
+    { id: 'P1', type: 'picture', tcStart: '14:30:00:00', durationFrames: 240, fps: 24 },
+    { id: 'S1', type: 'sound', tcStart: '14:30:00:00', durationFrames: 300, fps: 30 },
+    { id: 'P2', type: 'picture', tcStart: '14:31:00:00', durationFrames: 240, fps: 24 },
+    { id: 'S2', type: 'sound', tcStart: '14:31:00:15', durationFrames: 300, fps: 30 }, // +0.5 s
+  ]);
+  assert.deepEqual(
+    r.pairs.map((p) => [p.picture, p.sound, p.offsetFrames, p.drift.lenDeltaFrames]),
+    [
+      ['P1', 'S1', 0, 0],
+      ['P2', 'S2', 12, 0],
+    ],
+  );
+  assert.deepEqual(r.mos, []);
 });
 
 // ── media_inventory (gated) ───────────────────────────────────────────

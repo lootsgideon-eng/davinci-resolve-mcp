@@ -22,6 +22,8 @@ ignored scratch folders such as `docs/_scratch/`.
   correction guidance and Resolve color API boundaries.
 - [Resolve Scripting API Reference](reference/resolve_scripting_api.txt) — bundled
   Resolve scripting API text used for parity checks.
+- [Resolve 21.1 Typed API](reference/resolve-211-typed-api.md) — vendor stub,
+  scripting changelog, provenance and an executable-reference inventory.
 - [Contributing and Project Layout](contributing.md) — contribution workflow,
   platform support, security notes, and repository structure.
 - [Release Process](process/release-process.md) — maintainer release checklist.
@@ -41,51 +43,63 @@ ignored scratch folders such as `docs/_scratch/`.
 - [Project Lifecycle](kernels/project-lifecycle-kernel.md)
 - [Extension Authoring](kernels/extension-authoring-kernel.md)
 
-## Claude Code Skills
+## Portable Agent Skills
 
-Per-domain skills in `.claude/skills/` route craft ↔ live tools ↔ offline
-advanced tools automatically when an agent works in that domain. They are thin
-bridges — the authoritative depth stays in the kernels and guides above.
+Per-domain skills in `.agents/skills/` route craft ↔ live tools ↔ offline
+advanced tools automatically when an agent works in that domain. This is the
+canonical, client-neutral source. Codex discovers it directly; Claude Code loads
+`.claude/skills/` copies that are CONTENT-COMPLETE and byte-identical to the
+canonical files — Claude routes on the frontmatter description at selection
+time, so a pointer stub would degrade skill routing. Edit either copy, then run
+`scripts/agent-rules/sync_portable_assets.py`; the parity guard
+(`tests/test_portable_asset_parity.py`) fails the suite on drift.
 
-- `resolve-mcp` (`.claude/skills/resolve-mcp/SKILL.md`) — orientation/index: the map to the domain skills below (self-trigger; not an auto-loader)
-- `resolve-color` (`.claude/skills/resolve-color/SKILL.md`) — grading, looks, shot match, LUT/CDL/DRX
-- `resolve-edit` (`.claude/skills/resolve-edit/SKILL.md`) — cutting, ranges, variants, changelist
-- `resolve-conform` (`.claude/skills/resolve-conform/SKILL.md`) — conform, relink, finishing QC, grade tracing
-- `resolve-delivery` (`.claude/skills/resolve-delivery/SKILL.md`) — render, deliverable QC, media/provenance
-- `resolve-fusion` (`.claude/skills/resolve-fusion/SKILL.md`) — Fusion comps (titles, motion graphics, VFX)
-- `resolve-audio` (`.claude/skills/resolve-audio/SKILL.md`) — audio/Fairlight tracks, buses, loudness, sync
-- `resolve-media-pool` (`.claude/skills/resolve-media-pool/SKILL.md`) — media pool ingest, organize, multicam
-- `resolve-media-analysis` (`.claude/skills/resolve-media-analysis/SKILL.md`) — source-safe media intelligence
+- `resolve-mcp` — orientation/index: the map to the domain skills below (self-trigger; not an auto-loader)
+- `resolve-color` — grading, looks, shot match, LUT/CDL/DRX
+- `resolve-edit` — cutting, ranges, variants, changelist
+- `resolve-conform` — conform, relink, finishing QC, grade tracing
+- `resolve-delivery` — render, deliverable QC, media/provenance
+- `resolve-fusion` — Fusion comps (titles, motion graphics, VFX)
+- `resolve-audio` — audio/Fairlight tracks, buses, loudness, sync
+- `resolve-media-pool` — media pool ingest, organize, multicam
+- `resolve-media-analysis` — source-safe media intelligence
 
-Each skill is a directory containing `SKILL.md`. Claude Code does not discover
-loose `.md` files in `.claude/skills/`; a skill placed at the top level of that
-directory silently never loads.
+Each canonical skill is a directory containing `SKILL.md`. The Claude adapter
+uses the same directory shape because Claude Code does not discover loose files.
 
 Two end-to-end assembly recipes sit alongside the domain skills. Where a domain
 skill routes, these two walk a whole job:
 
-- `resolve-rough-cut` (`.claude/skills/resolve-rough-cut/SKILL.md`) — **additive**:
+- `resolve-rough-cut` — **additive**:
   select shots from a folder of many clips into an assembled timeline.
-- `resolve-tighten-recording` (`.claude/skills/resolve-tighten-recording/SKILL.md`)
+- `resolve-tighten-recording`
   — **subtractive**: remove dead air from one long single-take recording.
 
-Two more sit outside the domain routing:
+Three more sit outside the domain routing:
 
-- `house-style` (`.claude/skills/house-style/SKILL.md`) — accumulated editorial
-  corrections, so the same note is not given twice. Claude-only; append to it
+- `house-style` — accumulated editorial
+  corrections, so the same note is not given twice. Append to it
   when an editorial decision is corrected.
-- `resolve-session` (`.claude/skills/resolve-session/SKILL.md`) — `/resolve-session`
+- `resolve-session` — `/resolve-session`
   connects, confirms edition and bridge, and reports project/timeline/pool state.
+- `release-check` — `/release-check`
+  walks a version bump using [docs/process/release-process.md](process/release-process.md)
+  as the sole source; the skill wraps that doc, it does not duplicate it.
 
 The offline half of every one is the advanced server; see
 [Advanced Server](../resolve-advanced/README.md).
 
-## Claude Code Hooks and Subagents
+## Portable Hooks and Reviewers
 
-Two `PreToolUse` guards enforce rules `AGENTS.md` states in prose. They ship as
-scripts but are **not** wired up by default — the repository does not enable
-hooks on your behalf. Opt in by adding the block below to your own
-`.claude/settings.local.json` (gitignored, so it stays yours):
+Four canonical hooks live in `.agents/hooks/` — two `PreToolUse` guards
+enforcing rules `AGENTS.md` states in prose, and two `PostToolUse` checks that
+surface engineering drift immediately after the edit that caused it. Thin
+wrappers in `.claude/hooks/` and `.codex/hooks/` translate only the host
+protocol; policy stays in the canonical scripts.
+
+Codex wiring is committed in `.codex/hooks.json`. Because project hooks execute
+commands, review and trust that file through Codex's `/hooks` UI. Claude Code
+users opt in by adding this block to `.claude/settings.local.json`:
 
 ```json
 {
@@ -111,31 +125,74 @@ hooks on your behalf. Opt in by adding the block below to your own
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/agent_rules_drift_check.py",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/run_matching_test.py",
+            "timeout": 90
+          }
+        ]
+      }
     ]
   }
 }
 ```
 
-Hooks are read at session start, so restart Claude Code after adding them. The
-two guards are:
+Hooks are read at session start, so restart the client after enabling them. The
+four canonical policies are:
 
-- `.claude/hooks/frame_verification_guard.py` — denies grade-applying actions on
+- `.agents/hooks/frame_verification_guard.py` — denies grade-applying actions on
   `timeline_item_color` until the session has actually looked at a
   Resolve-rendered frame, and asks before whole-grade artifacts
   (`safe_copy_grade`, `bulk_match_to_hero`) overwrite hand-work. `dry_run`
   passes through untouched.
-- `.claude/hooks/source_media_guard.py` — denies shell commands that write,
+- `.agents/hooks/source_media_guard.py` — denies shell commands that write,
   move, or delete source media outside a scratch root. Reads (`ffprobe`, and
   `ffmpeg` writing into scratch) pass.
+- `.agents/hooks/agent_rules_drift_check.py` — after an edit to anything
+  `generate.mjs` reads (`docs/SKILL.md`, `docs/kernels/README.md`,
+  `resolve-advanced/README.md`, and `generate.mjs` itself, which carries the
+  DOMAINS manifest inline) or to `AGENTS.md`, which it writes, runs
+  `node scripts/agent-rules/generate.mjs --check` and surfaces the result. It
+  distinguishes real drift from a generator that threw before it could look —
+  regenerating fixes the first and not the second. Informational only; never
+  blocks. Skips quietly if `node` isn't on `PATH`. **If `generate.mjs` grows a
+  new input, add it to `SOURCE_PATHS` in the hook** — an unwatched input is a
+  silent hook on exactly the edit it exists to catch.
+- `.agents/hooks/run_matching_test.py` — after an edit to `src/<module>.py`,
+  runs the matching `tests/test_<module>.py` if one exists, using the project
+  venv (`venv/bin/python`) so `pytest` is actually importable. Informational
+  only; skips quietly if there's no matching test file or no working `pytest`.
+  A fast partial net, not coverage: 72 of the 126 modules under `src/` have a
+  matching test under this convention, densely in `src/utils/` and not at all
+  for `src/server.py` or `src/granular/common.py`. Silence means "no matching
+  test file", not "this edit is fine".
 
-Two review subagents in `.claude/agents/` run in their own context so frame
-images stay out of the main session:
+Codex does not currently support an interactive `ask` result from `PreToolUse`.
+For the two whole-grade actions, its adapter adds a warning while the MCP
+server's confirmation-token gate remains authoritative. Hard denials, including
+missing frame evidence and source-media writes, block in both clients.
+
+Three canonical reviewer roles live in `.agents/roles/`, with native Codex
+definitions under `.codex/agents/` and Claude adapters under `.claude/agents/`:
 
 - `cut-reviewer` — screens an assembled timeline from its frames and reports on
   pacing, shot order, continuity, and coverage gaps.
 - `grade-match-verifier` — measures shot match numerically from rendered frames
   against the project's R−B tolerance, and reports mask pixel counts so an empty
   skin mask cannot pass as a match.
+- `drift-guard-reviewer` — runs the doc/generated-file drift-guard test family
+  (the same checks `npm-publish.yml` runs before every release) and reports
+  which files are stale relative to their source, without fixing them.
 
 ## Authoring References
 

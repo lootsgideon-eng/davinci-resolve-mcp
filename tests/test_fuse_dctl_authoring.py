@@ -27,6 +27,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.utils import fuse_templates, dctl_templates  # noqa: E402
+import src.server as server_module  # noqa: E402
 from src.server import fuse_plugin, dctl  # noqa: E402
 
 
@@ -358,6 +359,17 @@ class TestFusePluginAction(unittest.TestCase):
         self.assertIn('valid', r)
         self.assertIn('checker', r)
 
+    def test_luac_discovery_is_cached(self):
+        server_module._find_luac.cache_clear()
+        with patch('src.server.subprocess.run') as run:
+            run.return_value.returncode = 0
+            first = server_module._find_luac()
+            second = server_module._find_luac()
+        self.assertEqual(first, 'luac')
+        self.assertEqual(second, 'luac')
+        self.assertEqual(run.call_count, 1)
+        server_module._find_luac.cache_clear()
+
     def test_validate_lua_bad(self):
         if LUAC is None:
             self.skipTest("luac not installed")
@@ -577,7 +589,7 @@ class TestRoundtripFilesystem(unittest.TestCase):
         # Drop a non-MCP file in the Fuses dir; default list should hide it.
         os.makedirs(self.fake_paths['fuses_dir'], exist_ok=True)
         non_mcp_path = os.path.join(self.fake_paths['fuses_dir'], 'Foreign.fuse')
-        with open(non_mcp_path, 'w') as f:
+        with open(non_mcp_path, 'w', encoding="utf-8") as f:
             f.write("-- not authored by MCP\nFuRegisterClass()\n")
 
         try:

@@ -2,6 +2,7 @@
 
 from src.granular.common import *  # noqa: F401,F403
 from src.utils.multicam import build_multicam_setup_plan
+from src.utils.resolve_writes import set_current_timeline, describe_switch_failure
 
 resolve = ResolveProxy()
 
@@ -69,6 +70,37 @@ def _appended_item_summary(item):
     except Exception:
         name = None
     return {"timeline_item_id": item_id, "name": name}
+
+
+def _clips_from_ids(root, clip_ids, *, verb, distinct=False):
+    """Resolve Media Pool clip unique IDs to clips, all or nothing. Returns (clips, error).
+
+    The granular twin of src/server.py's _clips_from_ids. append_to_timeline,
+    auto_sync_audio, delete_media_pool_clips and move_clips_to_folder used to drop
+    every id that matched no clip and hand Resolve the rest, so a mixed batch acted
+    on a subset and answered like a full one. Clips come back in request order;
+    distinct=True collapses repeated ids, as the old set-based lookup did for
+    delete and move.
+    """
+    if not isinstance(clip_ids, list) or not clip_ids:
+        return None, {"success": False,
+                      "error": "clip_ids must be a non-empty list of Media Pool clip unique IDs"}
+    wanted = [str(cid) for cid in clip_ids]
+    if distinct:
+        wanted = list(dict.fromkeys(wanted))
+    by_id = {c.GetUniqueId(): c for c in _find_clips_by_ids(root, set(wanted))}
+    unresolved = [cid for cid in wanted if cid not in by_id]
+    if unresolved:
+        return None, {
+            "success": False,
+            "error": (f"Clip(s) not found: {', '.join(unresolved)}. {len(unresolved)} of "
+                      f"{len(wanted)} clip_ids matched no clip anywhere in the Media Pool; "
+                      f"nothing was {verb}. Pass only ids that still exist."),
+            "unresolved_clip_ids": unresolved,
+            "resolved_clip_ids": [cid for cid in wanted if cid in by_id],
+        }
+    return [by_id[cid] for cid in wanted], None
+
 
 @mcp.resource("resolve://media-pool-clips")
 def list_media_pool_clips() -> List[Dict[str, Any]]:
@@ -155,12 +187,17 @@ def append_to_timeline(
 
     Args:
         clip_ids: Simple form — list of MediaPoolItem unique IDs to append in order.
+            Every id must resolve: one that matches no clip fails the call and
+            nothing is appended.
         clip_infos: Positioned form — list of dicts with keys clip_id (or
             media_pool_item_id), start_frame, end_frame, record_frame, track_index,
             and optional media_type (1=video only, 2=audio only). record_frame is
             relative to the current timeline start frame by default; pass
             record_frame_mode="absolute" for raw Resolve recordFrame values.
             Returns timeline_item_id per appended item.
+            A MediaPoolItem whose Type is Subtitle is refused on Resolve 21.0+
+            with code SUBTITLE_APPEND_CRASH. On Studio 21.1.2.10 and on free
+            21.0.3.7 that clipInfo aborts Resolve (issue #335).
     """
     project, mp, err = _get_mp()
     if err:
@@ -173,7 +210,8 @@ def append_to_timeline(
         timeline_start = _timeline_start_frame(current_timeline)
         built = []
         for i, ci in enumerate(clip_infos):
-            row, row_err = _build_append_clip_info_dict(root, ci, i, timeline_start)
+            row, row_err = _build_append_clip_info_dict(
+                root, ci, i, timeline_start, timeline=current_timeline)
             if row_err:
                 return row_err
             built.append(row)
@@ -195,13 +233,13 @@ def append_to_timeline(
         return {"success": True, "count": len(items_out), "items": items_out}
     if not clip_ids:
         return {"error": "Provide clip_ids (simple) or clip_infos (positioned)"}
-    root = mp.GetRootFolder()
-    clips = [_find_clip_by_id(root, cid) for cid in clip_ids]
-    clips = [c for c in clips if c]
-    if not clips:
-        return {"error": "No valid clips found"}
+    clips, clips_err = _clips_from_ids(mp.GetRootFolder(), clip_ids, verb="appended")
+    if clips_err:
+        return clips_err
     result = mp.AppendToTimeline(clips)
-    return {"success": True, "count": len(result) if result else 0}
+    if not result:
+        return {"success": False, "error": "Failed to append clip_ids to timeline"}
+    return {"success": True, "count": len(result)}
 
 
 @mcp.tool()
@@ -272,15 +310,22 @@ def setup_multicam_timeline(
     timeline = mp.CreateEmptyTimeline(plan["name"])
     if not timeline:
         return {"error": f"Failed to create multicam setup timeline: {plan['name']}"}
-    try:
-        project.SetCurrentTimeline(timeline)
-    except Exception:
-        pass
+    switched, switch_detail = set_current_timeline(project, timeline)
+    if not switched:
+        return {"error": describe_switch_failure(switch_detail, "stacking the angles"),
+                "switch": switch_detail}
+    start_timecode_set = None
     if plan.get("start_timecode"):
+        # A refused start timecode leaves the timeline at 01:00:00:00 while every
+        # recordFrame below was computed against the requested one, so the whole
+        # stack lands at the wrong absolute time. Reported, not swallowed.
         try:
-            timeline.SetStartTimecode(plan["start_timecode"])
-        except Exception:
-            pass
+            start_timecode_set = bool(timeline.SetStartTimecode(plan["start_timecode"]))
+        except Exception as exc:
+            return {"error": f"SetStartTimecode('{plan['start_timecode']}') raised: {exc}"}
+        if not start_timecode_set:
+            return {"error": f"SetStartTimecode('{plan['start_timecode']}') was refused; "
+                             f"the angle stack would land at the wrong absolute time"}
 
     video_tracks = _ensure_timeline_tracks_for_multicam(timeline, "video", plan.get("max_video_track", 0))
     if not video_tracks.get("success"):
@@ -299,7 +344,8 @@ def setup_multicam_timeline(
     append_rows = plan.get("append_rows") or []
     append_infos = []
     for index, row in enumerate(append_rows):
-        clip_info, clip_err = _build_append_clip_info_dict(root, row, index, timeline_start)
+        clip_info, clip_err = _build_append_clip_info_dict(
+            root, row, index, timeline_start, timeline=timeline)
         if clip_err:
             return clip_err
         append_infos.append(clip_info)
@@ -335,7 +381,8 @@ def auto_sync_audio(
     Mirrors MediaPool.AutoSyncAudio([items], {audioSyncSettings}) per docs lines 600-614.
 
     Args:
-        clip_ids: List of MediaPoolItem unique IDs to sync.
+        clip_ids: List of MediaPoolItem unique IDs to sync. Every id must resolve:
+            one that matches no clip fails the call and nothing is synced.
         sync_mode: 'waveform' or 'timecode' (default on Resolve side: 'timecode').
         channel_number: int >= 1 for channel offset, or 'automatic' (-1) / 'mix' (-2).
             Only used in waveform mode.
@@ -350,11 +397,9 @@ def auto_sync_audio(
         return err
     if not clip_ids:
         return {"error": "clip_ids must be a non-empty list"}
-    root = mp.GetRootFolder()
-    clips = [_find_clip_by_id(root, cid) for cid in clip_ids]
-    clips = [c for c in clips if c]
-    if not clips:
-        return {"error": "No valid clips found"}
+    clips, clips_err = _clips_from_ids(mp.GetRootFolder(), clip_ids, verb="synced")
+    if clips_err:
+        return clips_err
     settings, settings_err = _build_audio_sync_settings(
         r, sync_mode=sync_mode, channel_number=channel_number,
         retain_embedded_audio=retain_embedded_audio,
@@ -412,6 +457,7 @@ def import_timeline_from_file(file_path: str, import_options: Optional[Dict[str,
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_timelines_by_id(timeline_ids: List[str]) -> Dict[str, Any]:
     """Delete timelines by their unique IDs.
 
@@ -433,6 +479,7 @@ def delete_timelines_by_id(timeline_ids: List[str]) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_current_media_pool_folder(folder_path: str) -> Dict[str, Any]:
     """Navigate to a specific folder in the Media Pool.
 
@@ -450,18 +497,20 @@ def set_current_media_pool_folder(folder_path: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_media_pool_clips(clip_ids: List[str]) -> Dict[str, Any]:
     """Delete clips from the Media Pool by their unique IDs.
 
     Args:
-        clip_ids: List of clip unique IDs to delete.
+        clip_ids: List of clip unique IDs to delete. Every id must resolve: one
+            that matches no clip fails the call and nothing is deleted.
     """
     _, mp, err = _get_mp()
     if err:
         return err
-    clips = _find_clips_by_ids(mp.GetRootFolder(), set(clip_ids))
-    if not clips:
-        return {"error": "No matching clips found"}
+    clips, clips_err = _clips_from_ids(mp.GetRootFolder(), clip_ids, verb="deleted", distinct=True)
+    if clips_err:
+        return clips_err
     result = mp.DeleteClips(clips)
     return {"success": bool(result), "deleted_count": len(clips)}
 
@@ -481,6 +530,7 @@ def import_folder_from_file(file_path: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_media_pool_folders(folder_names: List[str]) -> Dict[str, Any]:
     """Delete folders from the current Media Pool location.
 
@@ -503,15 +553,16 @@ def move_clips_to_folder(clip_ids: List[str], target_folder_path: str) -> Dict[s
     """Move clips to a different Media Pool folder.
 
     Args:
-        clip_ids: List of clip unique IDs to move.
+        clip_ids: List of clip unique IDs to move. Every id must resolve: one
+            that matches no clip fails the call and nothing is moved.
         target_folder_path: Path to target folder (e.g. 'Master/Footage').
     """
     _, mp, err = _get_mp()
     if err:
         return err
-    clips = _find_clips_by_ids(mp.GetRootFolder(), set(clip_ids))
-    if not clips:
-        return {"error": "No matching clips found"}
+    clips, clips_err = _clips_from_ids(mp.GetRootFolder(), clip_ids, verb="moved", distinct=True)
+    if clips_err:
+        return clips_err
     target = _navigate_to_folder(mp, target_folder_path)
     if not target:
         return {"error": f"Target folder '{target_folder_path}' not found"}
@@ -581,6 +632,7 @@ def get_timeline_matte_list(item_index: int = 0, track_type: str = "video", trac
 
 
 @mcp.tool()
+@granular_destructive_op()
 def delete_clip_mattes(clip_id: str, matte_paths: List[str]) -> Dict[str, Any]:
     """Delete clip mattes from a MediaPoolItem.
 
@@ -663,6 +715,7 @@ def get_selected_clips() -> Dict[str, Any]:
 
 
 @mcp.tool()
+@granular_destructive_op()
 def set_selected_clip(clip_id: str) -> Dict[str, Any]:
     """Set a clip as selected in the Media Pool.
 

@@ -3,7 +3,7 @@
  *
  * Closes documented scripting-API gaps by direct SQLite UPDATE. Every write is gated:
  * project must be CLOSED + auto-backup + schema guard + read-back verify (db-patch.mjs).
- * Needs optional `better-sqlite3`. See the design notes design notes.
+ * Uses better-sqlite3 or the node:sqlite fallback.
  *
  * list_folders — read media-pool folders (name + color + lock)
  * rename_folder — Sm2MpFolder.Name (API has NO RenameSubFolder)
@@ -18,8 +18,20 @@
  */
 
 import { z } from 'zod';
+import { subtitleDbAction, subtitleSchemas } from '../subtitle-db.mjs';
+import { retimeDbAction, retimeSchemas } from '../retime-db.mjs';
 import { createRequire } from 'node:module';
-import { resolveDbPath, openGuarded, backup, requireClosed } from '../db-patch.mjs';
+import { resolveDbPath as _resolveDbPathRaw, responsiveRoots, openGuarded, backup, requireClosed } from '../db-patch.mjs';
+
+// projectName discovery walks library roots that macOS can render UNRESPONSIVE
+// (measured: a hung Lite sandbox container froze every lookup). Probe the
+// roots with a deadline first and search only the ones that answer; the
+// not-found error then names any skipped root.
+async function resolveDbPath(p) {
+  if (p.projectDb || !p.projectName) return _resolveDbPathRaw(p);
+  const { roots, skipped } = await responsiveRoots();
+  return _resolveDbPathRaw({ ...p, roots, skippedRoots: skipped });
+}
 
 const require = createRequire(import.meta.url);
 
@@ -52,6 +64,8 @@ const relayoutSchema = z.object({
   originX: z.number().int().optional().describe('Clean-row start x (default 290 — matches native Cleanup Node Graph)'),
   originY: z.number().int().optional().describe('Clean-row y (default 428)'),
   spacingX: z.number().int().optional().describe('Clean-row x spacing (default 495)'),
+  spacingY: z.number().int().optional().describe('Lane pitch for stacked branches (default 178)'),
+  layout: z.enum(['topology', 'row']).optional().describe('topology (default) or row'),
   iConfirmProjectClosed: confirm,
 });
 
@@ -92,11 +106,22 @@ function selectOne(db, table, col, value) {
 export const projectDbTool = {
   name: 'project_db',
   description:
-    'Beyond-the-API live Project.db patches (plain columns) — closes gaps the scripting API cannot. Project must be CLOSED (auto-backup + schema guard + verify). Actions: list_folders, rename_folder (no RenameSubFolder API), set_folder_color, list_clips, set_clip_marks, relayout_node_graphs (whole-project Cleanup Node Graph — rewrites node x/y in every graded version Body; grade content untouched; REQUIRES full Resolve quit+relaunch after patching, it caches open projects in memory), list_subtitle_styles, set_subtitle_style (caption font family/size/italic/weight + normalised position — the scripting API exposes NO subtitle styling; whole-track, not per-caption; same quit+relaunch requirement). Needs optional better-sqlite3.',
+    'Beyond-the-API Project.db patches: list_folders, rename_folder, set_folder_color, list_clips, set_clip_marks, relayout_node_graphs, list_subtitle_styles, set_subtitle_style (basic track font/position, NOT animation presets). ' +
+    'Subtitle actions: list_subtitle_presets(projectName|projectDb, timeline?) reads linked Fusion animation presets; ' +
+    'copy_subtitle_preset(sourceProject|sourceProjectDb, sourceTimeline, sourceTrack?, projectName|projectDb, timeline, track?, replace?, inputs?); ' +
+    'set_subtitle_preset(projectName|projectDb, timeline, track?, inputs) edits Word Highlight controls: font, fontStyle, size, position:[x,y], textRed/Green/Blue/Alpha, highlightRed/Green/Blue, outlineRed/Green/Blue, outlineEnabled:0|1, thickness, shadowEnabled:0|1, shadowRed/Green/Blue, shadowOffset:[x,y], shadowSoftness/X/Y, horizontalAlign/verticalAlign (justification integers; the centred reference stores 3); RGB 0..1. Shadow is shading element 8, a drop shadow, not a stroke on every word. allWordsOutlineEnabled:0|1, allWordsOutlineRed/Green/Blue, allWordsOutlineThickness draw an outline on every word (Text+ element 4; outline* above is the spoken word only). Spoken-word highlight: highlightFillEnabled:0|1, highlightSoftness/Glow/Blend, and a background pill highlightBackgroundEnabled:0|1, highlightBackgroundRed/Green/Blue, highlightBackgroundOffsetX/OffsetY/Width/Height/Round/Softness/Glow/Blend. Layout: wordsPerLine (integer >=1), writeOn:0|1, showSpeaker:0|1. Per-word scale and cue transitions are not literal inputs and are refused. ' +
+    'list_captions(projectName|projectDb, timeline, track?) returns text, start/end and words plus originalWords; ' +
+    'write_captions(same selectors, add:[{text,start,end,words:[{text,start,end}]}]?, replace:[{id,text,start,end,words}]?, delete:[id]?, templateCaptionId?) edits/adds/deletes in one transaction; all times are absolute timeline frames, end exclusive, caption frames integers, word frames may be fractional; ' +
+    'check_captions(same selectors, maxCharacters?:24) flags timing gaps/zero lengths/overflow heuristics. Subtitle track defaults to 1. ' +
+    'Speed ramps: list_video_items(projectName|projectDb, timeline?) lists video items with their decoded retime; '+
+    'set_speed_ramp(projectName|projectDb, itemId | timeline+track?+index?, segments:[{durationFrames, speed, easeFrames?}], allowRetimed?, dryRun?) writes a variable-speed ramp from the clip head (Studio 21 protobuf Sm2TimeMap + Duration; render-verified on 21.0.4.5); easeFrames (frames, or auto) eases the speed point where that segment starts, like Ease In and Out. ' +
+    'New subtitle and speed-ramp writes require Resolve fully QUIT (checked through the process list) and iConfirmProjectClosed:true; dryRun:true previews without writing. Unique SQLite snapshot backup, schema guards, atomic transaction and readback. Readback is not render verification. Uses better-sqlite3 or node:sqlite (Node 22.16+ / 23.8+); automatic Windows/macOS/Linux library discovery.',
   async handler({ action, args }) {
+    if (Object.hasOwn(subtitleSchemas, action)) return subtitleDbAction(action, args, resolveDbPath);
+    if (Object.hasOwn(retimeSchemas, action)) return retimeDbAction(action, args, resolveDbPath);
     if (action === 'list_folders') {
       const p = listFoldersSchema.parse(args);
-      const db = openGuarded(resolveDbPath(p), { table: 'Sm2MpFolder', column: 'Name' });
+      const db = openGuarded(await resolveDbPath(p), { table: 'Sm2MpFolder', column: 'Name' });
       try {
         return { folders: db.prepare('SELECT Name, ColorTag FROM Sm2MpFolder ORDER BY Name').all() };
       } finally {
@@ -106,7 +131,7 @@ export const projectDbTool = {
     if (action === 'rename_folder') {
       const p = renameFolderSchema.parse(args);
       requireClosed(p);
-      const dbPath = resolveDbPath(p);
+      const dbPath = await resolveDbPath(p);
       const bak = backup(dbPath);
       const db = openGuarded(dbPath, { writable: true, table: 'Sm2MpFolder', column: 'Name' });
       try {
@@ -121,7 +146,7 @@ export const projectDbTool = {
     if (action === 'set_folder_color') {
       const p = folderColorSchema.parse(args);
       requireClosed(p);
-      const dbPath = resolveDbPath(p);
+      const dbPath = await resolveDbPath(p);
       const bak = backup(dbPath);
       const db = openGuarded(dbPath, { writable: true, table: 'Sm2MpFolder', column: 'ColorTag' });
       try {
@@ -135,7 +160,7 @@ export const projectDbTool = {
     }
     if (action === 'list_clips') {
       const p = listClipsSchema.parse(args);
-      const db = openGuarded(resolveDbPath(p), { table: 'Sm2MpMedia', column: 'MarkIn' });
+      const db = openGuarded(await resolveDbPath(p), { table: 'Sm2MpMedia', column: 'MarkIn' });
       try {
         return { clips: db.prepare('SELECT Name, MarkIn, MarkOut FROM Sm2MpMedia ORDER BY Name LIMIT 500').all() };
       } finally {
@@ -146,7 +171,7 @@ export const projectDbTool = {
       const p = clipMarksSchema.parse(args);
       requireClosed(p);
       if (p.markIn == null && p.markOut == null) throw new Error('provide markIn and/or markOut');
-      const dbPath = resolveDbPath(p);
+      const dbPath = await resolveDbPath(p);
       const bak = backup(dbPath);
       const db = openGuarded(dbPath, { writable: true, table: 'Sm2MpMedia', column: 'MarkIn' });
       try {
@@ -162,8 +187,8 @@ export const projectDbTool = {
     if (action === 'relayout_node_graphs') {
       const p = relayoutSchema.parse(args);
       const layout = require('../../vendor/drx-codec/node-layout.js');
-      const layoutOpts = { originX: p.originX, originY: p.originY, spacingX: p.spacingX };
-      const dbPath = resolveDbPath(p);
+      const layoutOpts = { originX: p.originX, originY: p.originY, spacingX: p.spacingX, spacingY: p.spacingY, layout: p.layout };
+      const dbPath = await resolveDbPath(p);
       const write = !p.dryRun;
       if (write) requireClosed(p);
       const bak = write ? backup(dbPath) : null;
@@ -228,7 +253,7 @@ export const projectDbTool = {
     if (action === 'list_subtitle_styles') {
       const p = listSubtitleStylesSchema.parse(args);
       const style = require('../../vendor/drp-format/subtitle-style.js');
-      const db = openGuarded(resolveDbPath(p), { table: 'Sm2TiTrack', column: 'FieldsBlob' });
+      const db = openGuarded(await resolveDbPath(p), { table: 'Sm2TiTrack', column: 'FieldsBlob' });
       try {
         const counts = new Map();
         const tracks = [];
@@ -259,7 +284,7 @@ export const projectDbTool = {
         return {
           tracks,
           note: tracks.some((t) => t.styled === false)
-            ? 'Tracks with styled:false carry no style blob (Resolve writes a NumLayers-only stub until the track is styled once in the UI); set_subtitle_style cannot patch those.'
+            ? 'Tracks with styled:false carry no style blob (Resolve writes a NumLayers-only stub until the track is styled once in the UI); set_subtitle_style cannot patch those. This covers scripted routes too: a track built by MediaPool.ImportMedia(srt) + AppendToTimeline([srtClip]) reports styled:false (confirmed on Studio 21.0.4.5, issue #169), so style once in the UI regardless of how the track was created.'
             : undefined,
         };
       } finally {
@@ -281,7 +306,7 @@ export const projectDbTool = {
 
       const write = !p.dryRun;
       if (write) requireClosed(p);
-      const dbPath = resolveDbPath(p);
+      const dbPath = await resolveDbPath(p);
       const bak = write ? backup(dbPath) : null;
       const db = openGuarded(dbPath, { writable: write, table: 'Sm2TiTrack', column: 'FieldsBlob' });
       try {

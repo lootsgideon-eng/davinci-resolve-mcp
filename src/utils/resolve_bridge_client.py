@@ -28,11 +28,25 @@ proxy deliberately does not.
 
 ## What it does not hide
 
-- **Latency.** Every call is a loopback round trip, measured at ~0.35 ms. Fine
-  for hundreds of calls, noticeable for tens of thousands — enumerating a large
-  timeline item-by-item is the shape that bites.
+- **Latency.** Every call is a loopback round trip. With a new connection per
+  call that was ~0.4 ms on macOS and 1-14 ms on Windows (#327); the connection
+  is now kept open between calls (~0.17 ms on macOS). Fine for hundreds of
+  calls, noticeable for tens of thousands — enumerating a large timeline
+  item-by-item is the shape that bites.
 - **Bridge absence.** If the in-Resolve script is not running, construction fails
   with a clear message rather than pretending; there is nothing to fall back to.
+- **Incomplete replies.** A returned container longer than the surface's
+  `max_items` comes back short. That used to be invisible, and a short list is
+  indistinguishable from a genuinely short result — an 864-clipInfo
+  `AppendToTimeline` returned 500 items and a caller counted them as the whole
+  answer. The surface now reports every drop and `_BoundMethod` surfaces it
+  (`transport.truncations`, plus a warning naming the method).
+
+  It warns rather than raising, deliberately: the native call has already *run*
+  by the time the reply is encoded, so raising would turn completed Resolve work
+  — a placed 864-item assembly — into an error and orphan the result. The honest
+  handling is for the caller to stop treating a returned list as a count, which
+  is why the tools that report item counts re-read them from the timeline.
 """
 
 from __future__ import annotations
@@ -70,6 +84,11 @@ REQUIRED_BRIDGE_OPERATIONS = ("call", "list_methods", "release_handles", "health
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
+#: Reuse a kept-alive connection only if it has been idle less than this. It is
+#: below the bridge's KEEPALIVE_IDLE_S, so the bridge never closes a connection
+#: the client is about to send on (#327).
+KEEPALIVE_REUSE_S = 20.0
+
 
 class BridgeUnavailable(RuntimeError):
     """The in-Resolve bridge could not be reached. Not a fallback condition."""
@@ -96,7 +115,13 @@ def bridge_enabled() -> bool:
 
 
 class BridgeTransport:
-    """One authenticated loopback connection per request, serialised."""
+    """An authenticated loopback connection, kept open between requests (#327).
+
+    Every request is still signed with its own nonce and timestamp; only the
+    TCP connection is reused. A bridge that predates keep-alive never says
+    `keep_alive: true`, and the client then closes after each reply, exactly as
+    it did before.
+    """
 
     def __init__(self, config: Dict[str, Any], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         self.host = config["host"]
@@ -117,6 +142,92 @@ class BridgeTransport:
         # keeps request/response pairing simple and matches the _bridge_lock
         # discipline the rest of the server already follows.
         self._lock = threading.RLock()
+        #: Replies the surface reported as incomplete, newest last: one row per
+        #: (method, dropped, total). Kept so a caller that suspects a short
+        #: enumeration can prove it instead of inferring it from a count that
+        #: looks plausible. Bounded — this is a diagnostic, not a log.
+        self.truncations: List[Dict[str, Any]] = []
+        self._sock: Optional[socket.socket] = None
+        self._reader = None
+        self._idle_since = 0.0
+
+    def close(self) -> None:
+        """Close the kept-alive connection, if any."""
+        with self._lock:
+            self._drop()
+
+    def _drop(self) -> None:
+        for closable in (self._reader, self._sock):
+            if closable is not None:
+                try:
+                    closable.close()
+                except OSError:
+                    pass
+        self._sock = self._reader = None
+
+    def _exchange(self, line: bytes, reuse: bool) -> bytes:
+        """Send one request line and read the reply line.
+
+        On a reused connection an empty reply or a send/read error means the
+        bridge closed the connection while it sat idle (a restart or reload),
+        before reading the request, so b"" is returned for a fresh retry.
+        """
+        if not reuse:
+            try:
+                # A connect that times out means no bridge, never a dialog: the
+                # kernel completes the handshake even while a modal dialog blocks
+                # Resolve. Windows retries a refused loopback SYN for ~2 s, so a
+                # short timeout fires here before the refusal does (#278).
+                sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            except OSError as exc:
+                raise self._unavailable(exc) from exc
+            self._sock, self._reader = sock, sock.makefile("rb")
+        try:
+            self._sock.settimeout(self.timeout)
+            self._sock.sendall(line)
+            raw = self._reader.readline(_bridge.MAX_REQUEST_BYTES + 1)
+        except (TimeoutError, socket.timeout) as exc:
+            self._drop()
+            raise BridgeCallError(
+                "bridge_timeout",
+                "Resolve did not answer in time — check for an open modal dialog, "
+                "which blocks its scripting API entirely",
+            ) from exc
+        except OSError as exc:
+            self._drop()
+            if reuse:
+                return b""
+            raise self._unavailable(exc) from exc
+        if not raw:
+            self._drop()
+        return raw
+
+    def note_truncation(self, method: str, truncated: Any) -> None:
+        """Record and announce a reply the surface could not carry in full."""
+        if not isinstance(truncated, dict):
+            return
+        row = {"method": method, **truncated}
+        with self._lock:
+            self.truncations.append(row)
+            del self.truncations[:-32]
+        # Shapes here come off the wire from a bridge that may be older than
+        # this client, so nothing is indexed or assumed present.
+        containers = truncated.get("containers")
+        first = containers[0] if isinstance(containers, list) and containers else {}
+        logger.warning(
+            "bridge reply for %s was TRUNCATED: %s of %s elements dropped (limit %s). "
+            "The returned list is not a count — re-read the object instead.",
+            method, truncated.get("dropped"),
+            first.get("total") if isinstance(first, dict) else None,
+            truncated.get("limit"),
+        )
+
+    def _unavailable(self, exc: OSError) -> BridgeUnavailable:
+        return BridgeUnavailable(
+            "Cannot reach the in-Resolve bridge on "
+            f"{self.host}:{self.port} ({exc}). Start it from "
+            "Workspace > Scripts > resolve_bridge."
+        )
 
     def request(self, operation: str, arguments: Dict[str, Any]) -> Any:
         payload = {
@@ -133,36 +244,17 @@ class BridgeTransport:
             raise BridgeCallError("request_too_large", "request exceeds the bridge limit")
 
         with self._lock:
-            try:
-                with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
-                    sock.settimeout(self.timeout)
-                    sock.sendall(line)
-                    raw = sock.makefile("rb").readline(_bridge.MAX_REQUEST_BYTES + 1)
-            except (TimeoutError, socket.timeout) as exc:
-                raise BridgeCallError(
-                    "bridge_timeout",
-                    "Resolve did not answer in time — check for an open modal dialog, "
-                    "which blocks its scripting API entirely",
-                ) from exc
-            except OSError as exc:
-                raise BridgeUnavailable(
-                    "Cannot reach the in-Resolve bridge on "
-                    f"{self.host}:{self.port} ({exc}). Start it from "
-                    "Workspace > Scripts > resolve_bridge."
-                ) from exc
-
-        if not raw:
-            raise BridgeCallError("bridge_protocol_error", "bridge closed without replying")
-        try:
-            response = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise BridgeCallError("bridge_protocol_error", "bridge returned invalid JSON") from exc
-        if not isinstance(response, dict):
-            raise BridgeCallError("bridge_protocol_error", "bridge returned a non-object")
-        if response.get("id") != payload["id"]:
-            # Mismatched ids mean interleaved responses; failing loudly beats
-            # handing a caller another request's answer.
-            raise BridgeCallError("bridge_protocol_error", "bridge response id does not match")
+            reuse = self._sock is not None and time.monotonic() - self._idle_since < KEEPALIVE_REUSE_S
+            if self._sock is not None and not reuse:
+                self._drop()
+            raw = self._exchange(line, reuse)
+            if not raw and reuse:
+                raw = self._exchange(line, False)
+            response = self._parse_reply(raw, payload["id"])
+            if response.get("keep_alive") is True and self._sock is not None:
+                self._idle_since = time.monotonic()
+            else:
+                self._drop()
         if response.get("ok") is not True:
             error = response.get("error") or {}
             raise BridgeCallError(
@@ -172,13 +264,48 @@ class BridgeTransport:
             )
         return response.get("result")
 
+    def _parse_reply(self, raw: bytes, request_id: str) -> Dict[str, Any]:
+        """Decode one reply line; any malformed reply also retires the connection."""
+        try:
+            return self._decode_reply(raw, request_id)
+        except BridgeCallError:
+            self._drop()
+            raise
+
+    @staticmethod
+    def _decode_reply(raw: bytes, request_id: str) -> Dict[str, Any]:
+        if not raw:
+            raise BridgeCallError("bridge_protocol_error", "bridge closed without replying")
+        try:
+            response = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BridgeCallError("bridge_protocol_error", "bridge returned invalid JSON") from exc
+        if not isinstance(response, dict):
+            raise BridgeCallError("bridge_protocol_error", "bridge returned a non-object")
+        if response.get("id") != request_id:
+            # Mismatched ids mean interleaved responses; failing loudly beats
+            # handing a caller another request's answer.
+            raise BridgeCallError("bridge_protocol_error", "bridge response id does not match")
+        return response
+
 
 def _encode_argument(value: Any) -> Any:
-    """Send a proxy back as the handle it stands for."""
+    """Send a proxy back as the handle it stands for.
+
+    A dict whose keys are not all strings goes as ``{"__pairs__": [[k, v], ...]}``.
+    JSON object keys are always strings, so ``{resolve.AUDIO_SYNC_MODE: ...}``
+    would otherwise reach Resolve keyed by ``"1.0"`` instead of the constant, and
+    Resolve ignores keys it does not recognise (AutoSyncAudio returned False on
+    21.0.4.5 for exactly this reason). The bridge rebuilds the dict with the
+    original keys. A dict that itself has a ``"__pairs__"`` key goes the same way,
+    so the marker is never ambiguous on the wire.
+    """
     if isinstance(value, BridgeProxy):
         return {"__handle__": value._handle}
     if isinstance(value, dict):
-        return {k: _encode_argument(v) for k, v in value.items()}
+        if "__pairs__" not in value and all(isinstance(k, str) for k in value):
+            return {k: _encode_argument(v) for k, v in value.items()}
+        return {"__pairs__": [[k, _encode_argument(v)] for k, v in value.items()]}
     if isinstance(value, (list, tuple)):
         return [_encode_argument(v) for v in value]
     return value
@@ -198,6 +325,34 @@ def _decode_value(transport: BridgeTransport, value: Any) -> Any:
     return value
 
 
+# Fusion's own objects under-report themselves, and unlike Resolve's they cannot
+# be probed. `dir()` on a Fusion Tool lists 38 names — with "Composition"
+# appearing twice — and omits GetAttrs/SetAttrs, which are documented Fusion Tool
+# methods that work perfectly when called: measured on free 21.0.3.7 over this
+# bridge, GetAttrs returned {TOOLS_Name: "Blur1", TOOLS_RegID: "Blur"} and
+# SetAttrs renamed the tool. Resolve fabricates a callable for ANY name, so
+# `dir()` is the only evidence of absence that exists — which means a name it
+# omits cannot be recovered by probing, only by knowing.
+#
+# This is a curated exception, not a relaxation of the strict proxy. It applies
+# only to names that are documented Fusion methods, and only on an object whose
+# own method list identifies it as a Fusion object. Resolve API capability
+# detection — `getattr(item, "CreateMagicMask", None)` — answers exactly as
+# before, which is what the strict proxy exists to protect.
+#
+# Symptom when this is missing: `fusion_comp add_tool` calls tool.GetAttrs() to
+# build its return value, so the action died with "has no attribute 'GetAttrs'
+# in this Resolve build" and took every server-authored Fusion graph with it.
+_FUSION_UNENUMERATED_METHODS = frozenset({"GetAttrs", "SetAttrs"})
+
+#: Names that positively identify a Fusion Tool or Composition, as opposed to a
+#: Resolve API object. Drawn from what `dir()` DOES report on each.
+_FUSION_OBJECT_MARKERS = frozenset({
+    "ConnectInput", "FindMainInput", "GetControlPageNames",   # Tool
+    "AddTool", "FindTool", "GetToolList",                     # Composition
+})
+
+
 class _BoundMethod:
     """One callable method on a proxied object."""
 
@@ -208,12 +363,22 @@ class _BoundMethod:
         self._handle = handle
         self._name = name
 
-    def __call__(self, *args: Any) -> Any:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if kwargs:
+            raise TypeError(
+                f"{self._name}() was called with keyword argument(s) "
+                f"{sorted(kwargs)} through the in-app bridge, which proxies "
+                "Resolve calls positionally. Pass every argument positionally "
+                "(Resolve's own signatures accept it) — e.g. "
+                "StartRendering([job_ids], False) instead of "
+                "StartRendering([job_ids], isInteractiveMode=False)."
+            )
         result = self._transport.request(
             "call",
             {"target": self._handle, "method": self._name,
              "args": [_encode_argument(a) for a in args]},
         )
+        self._transport.note_truncation(self._name, (result or {}).get("truncated"))
         return _decode_value(self._transport, (result or {}).get("value"))
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
@@ -308,7 +473,13 @@ class BridgeProxy:
                 probe = self._transport.request("get_attribute",
                                                 {"target": self._handle, "name": name}) or {}
                 if probe.get("kind") == "value":
+                    self._transport.note_truncation(name, probe.get("truncated"))
                     return _decode_value(self._transport, probe.get("value"))
+                if (name in _FUSION_UNENUMERATED_METHODS
+                        and self._methods() & _FUSION_OBJECT_MARKERS):
+                    # A Fusion object omitting one of its own documented
+                    # methods — see _FUSION_UNENUMERATED_METHODS.
+                    return _BoundMethod(self._transport, self._handle, name)
                 # Matches native semantics: hasattr() is False, getattr(..., None)
                 # is None, and a capability check refuses instead of guessing.
                 # A `callable` answer lands here too — Resolve fabricates one for

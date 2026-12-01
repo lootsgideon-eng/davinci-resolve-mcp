@@ -35,6 +35,7 @@ from src.utils.resolve_probe import has_method
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils import actor_identity, timeline_brain_db
+from .resolve_writes import set_current_timeline, describe_switch_failure
 
 logger = logging.getLogger("resolve-mcp.timeline-versioning")
 
@@ -155,18 +156,42 @@ def archive_current_timeline(
 
     # Resolve duplication must happen on the live timeline; pin current folder
     # to Archive bin first so the duplicate lands there directly.
+    # The caller's current bin is restored afterwards: the destructive action
+    # that runs next may import media (timeline.film_stems_return does), and
+    # ImportMedia lands in the CURRENT bin, i.e. the Archive bin if left there.
+    try:
+        prior_folder = media_pool.GetCurrentFolder()
+    except Exception:
+        prior_folder = None
     archive_bin = _ensure_archive_bin(media_pool)
     if not media_pool.SetCurrentFolder(archive_bin):
         return {"success": False, "error": "Failed to set Archive as current bin"}
 
-    dup = tl.DuplicateTimeline(archived_name)
+    try:
+        dup = tl.DuplicateTimeline(archived_name)
+    finally:
+        if prior_folder is not None:
+            try:
+                if not media_pool.SetCurrentFolder(prior_folder):
+                    logger.warning("could not restore the current bin after archiving")
+            except Exception as exc:
+                logger.warning("could not restore the current bin after archiving: %s", exc)
     if dup is None:
         return {"success": False, "error": f"DuplicateTimeline('{archived_name}') failed"}
 
     # DuplicateTimeline drops the duplicate in the *current* folder (Archive),
     # but it also switches Resolve's current timeline to the duplicate. Restore
     # the working timeline as the active one so downstream mutation hits it.
-    project.SetCurrentTimeline(tl)
+    # A discarded False here sends every subsequent mutation into the ARCHIVE
+    # copy while the caller believes it is editing the working timeline, so the
+    # archive fails loudly instead.
+    switched, switch_detail = set_current_timeline(project, tl)
+    if not switched:
+        return {"success": False,
+                "error": describe_switch_failure(
+                    switch_detail, "returning to the working timeline after archiving"),
+                "archived_timeline_name": archived_name,
+                "switch": switch_detail}
 
     # Timebase snapshot — timeline_clip_usage stores ABSOLUTE record frames
     # (GetStart() includes the start-timecode offset), so readers need the
@@ -612,10 +637,13 @@ def rollback_to_version(
     if restored is None:
         return {"success": False, "error": f"DuplicateTimeline('{restored_name}') failed"}
 
-    project.SetCurrentTimeline(restored)
+    switched, switch_detail = set_current_timeline(project, restored)
 
     return {
         "success": True,
+        "current_timeline_switched": switched,
+        "switch_error": (None if switched else describe_switch_failure(
+            switch_detail, "opening the restored timeline")),
         "rolled_back_from_version": version,
         "restored_timeline_name": restored_name,
         "archive_of_previous": archive_result,

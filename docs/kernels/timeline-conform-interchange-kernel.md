@@ -34,7 +34,7 @@ All actions are exposed through `timeline`.
 | `export_timeline_checked` | Resolve export aliases and guard timeline export paths to temp locations by default. |
 | `import_timeline_checked` | Guard timeline imports from temp locations and normalize import options. |
 | `compare_timelines` | Compare current timeline to another timeline or two supplied snapshots. |
-| `probe_interchange_roundtrip` | Export, import, compare, and optionally delete the imported timeline. |
+| `probe_interchange_roundtrip` | Export, import, compare, and optionally delete the imported timeline, then make the starting timeline current again. |
 | `detect_missing_media` | Detect missing/offline media using Resolve status fields and file-path existence, with a sanitized diagnosis block for mounted-volume/folder/file failure modes. |
 | `build_relink_plan` | Read-only, bounded search-root scan for relink candidates by missing file basename. Skips broad scans by default when the source volume is not mounted. |
 | `conform_boundary_report` | Return capabilities, timeline structure, gaps/overlaps, source ranges, and missing-media summary. |
@@ -62,10 +62,55 @@ Supported aliases include `aaf`, `drt`, `edl`, `edl_cdl`, `edl_sdl`,
 - Source range reporting grouped generated media paths with requested handles.
 - Guarded exports succeeded for FCPXML, DRT, EDL, AAF, and OTIO.
 - FCPXML directory-style exports are normalized with a `primary_file` path.
+  `import_timeline_checked` also accepts the bundle directory itself (the
+  export's `path`) and imports the `Info.fcpxml` inside it.
+- Clip fades set with `SetFades` do not survive an FCPXML round trip (reported
+  on Studio 21.1: imported clips read FadeIn/FadeOut 0 while Cross Dissolves
+  survive). This is likely Resolve's FCPXML writer; it has not been measured
+  on other formats.
 - DRT export/import/compare round-trip succeeded and cleaned up the imported
   timeline.
 - Synthetic-only unlink, missing-media detection, relink candidate planning,
   and safe relink all worked through generated media.
+
+## When Resolve is unreachable
+
+An unreachable Resolve used to end the work. It no longer has to: `timeline` serves two
+actions **above** the connection check, and every not-connected error carries an
+`offline_alternative` block naming them.
+
+- `author_offline(clips[], output_path, target?, name?, fps?, start_timecode?,
+  resolution?)` — write an importable timeline from a file-path clip plan.
+  Targets, in preference order:
+  - **`drt`** (default) — Resolve-native, carries track structure. Stamped at project
+    version 17 (Resolve 21.0); older builds need the advanced server's
+    `drt(action='downgrade')`. Verified map: 18.0.4 → 11, 19.1.x → 14, 21.0 → 17.
+  - **`otio`** — round-trips through this repo's own parser and carries gaps, per-clip
+    speed, and transitions. The target to pick when the plan has retimes.
+  - **`edl`** — CMX3600: video cuts and M2 speed, nothing else.
+- `offline_fallback_capabilities()` — whether authoring is available here, and why not
+  if it is not.
+
+Frame numbers are at the timeline rate and `end_frame` is **EXCLUSIVE**, matching
+`AppendToTimeline`'s half-open range.
+
+**It is an offer, not a substitute.** A caller who asked to build a timeline *in Resolve*
+has not succeeded because a file was written. The connection error stays an error, the
+block says outright that authoring does not complete what failed, and nothing is authored
+unless someone asks for it.
+
+Two warnings the result can carry, both for failures that are otherwise silent:
+
+- `media_tc_origin_assumed` — OTIO source frames are **timecode-absolute**. An event with
+  no media timecode origin imports as an *empty* timeline: the file opens, nothing
+  appears, no error is raised. Pass `media_start_tc_frame` (or an absolute
+  `src_tc_frame`) per clip. Every event that had to assume is named.
+- `retimes_flattened` — a `.drt` has no per-clip speed field, so retimes flatten to 100%
+  forward. Every event that lost one is named; author OTIO to keep them.
+
+Authoring runs in Node against `resolve-advanced/server/author-interchange.mjs` rather
+than a second Python writer — two writers to keep in agreement means the one that drifts
+is always the copy nobody runs. Without Node it refuses and says so.
 
 ## Boundaries
 
@@ -96,14 +141,22 @@ files and the project DB.
   source). Also: reverse/retimed subclip DB repair (reversed `source_start` =
   `masterFrames − 1 − endoffset`, live-validated), sequence lineage store + diff +
   rollback (hashed snapshots), and per-cut frame QC (oracle-frame vs
-  reference-render, scale-corrected, red/yellow/cyan verdicts).
-- **`color_trace`** — cross-project clip matching → a trace plan for carrying
-  grades across a re-conform (pairs with the color kernel's `drx grade_transfer`).
+  reference-render, scale-corrected, red/yellow/cyan verdicts; each cut is
+  compared clear of its transition windows, and Resolve's own FCP7 export
+  ingests with its `-1` edges resolved and its missing ticks tolerated).
+- **`color_trace`** — cross-project clip matching on media identity (pool id /
+  file path / reel / file name + source-range overlap; names last), from a
+  `Project.db` or an exported `.drp` (the Postgres/network-library route) → a trace
+  plan with a lossless `.drx` per graded match and a `plan.json`. The live half
+  is `timeline_item_color.apply_trace_plan` (dry-run resolution table → one
+  confirm_token → ApplyGradeFromDRX per resolved clip, timeline archived first).
+  Pairs with the color kernel's `drx grade_transfer` for single looks.
 - **`offline_ref`** — offline-reference clips have **no scripting API** but live
   inside `.drp`/`.drt` as `<OfflineClip>` entries; patch them here.
 - **`editorial`** — `parse_interchange` (EDL/OTIO/XMEML natively; **AAF via pyaaf2**,
   multi-layer Avid turnovers included — honest refuse only when pyaaf2 is absent),
-  `turnover_changelist` (moved/retimed/replaced/new/gone with timing guards),
+  `turnover_changelist` (moved/retimed/trimmed/replaced/new/gone plus transitions
+  added/dropped/changed with fade in/out, with timing guards),
   `conform_manifest`, `marker_roundtrip`.
 - **`drt` / `project_db`** — timeline file authoring and DB patching.
 
@@ -121,7 +174,7 @@ Gotchas the live path shares:
 - **Deps.** `better-sqlite3` gates lineage/reverse/DB; `sharp`/ffmpeg gate frame
   compare — call the advanced `capabilities` tool.
 
-See the `resolve-conform` skill (`.claude/skills/resolve-conform/SKILL.md`) for the
+See the `resolve-conform` skill (`.agents/skills/resolve-conform/SKILL.md`) for the
 craft ↔ live ↔ offline routing.
 
 ## Live Probe

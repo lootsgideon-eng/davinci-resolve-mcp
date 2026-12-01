@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -1657,7 +1659,7 @@ HTML = r"""<!doctype html>
       aspect-ratio: 16 / 9;
       background: var(--lab-workspace-letterbox);
       border-radius: var(--radius-sm);
-      object-fit: cover;
+      object-fit: contain;
       display: block;
     }
     .review-thumb.placeholder {
@@ -4264,6 +4266,11 @@ HTML = r"""<!doctype html>
           <select id="reviewBinFilter" aria-label="Filter by bin">
             <option value="">All bins</option>
           </select>
+          <select id="sourceSelectionFilter" aria-label="Filter by source selection">
+            <option value="all">All selections</option>
+            <option value="non-excluded">Non-excluded</option>
+            <option value="excluded">Excluded</option>
+          </select>
           <div class="review-view-toggle" role="tablist" aria-label="View mode">
             <button id="reviewViewGridBtn" class="active" data-view-mode="grid" type="button">Grid</button>
             <button id="reviewViewListBtn" data-view-mode="list" type="button">List</button>
@@ -5048,6 +5055,44 @@ HTML = r"""<!doctype html>
   <script>
     /* CONTROL_PANEL_I18N */
 
+    // ─── Panel auth ─────────────────────────────────────────────────────
+    // The launcher hands the per-launch bearer token over in the URL
+    // fragment (#token=…). Fragments never leave the browser, so the token
+    // is not in any request line or log. It is kept in localStorage for this
+    // origin, sent as Authorization on every fetch, and exchanged once for an
+    // HttpOnly cookie (POST /api/session) so <img src="/api/…"> loads work.
+    const PANEL_TOKEN_KEY = 'davinci_panel_token';
+    function captureLaunchToken() {
+      const m = window.location.hash.match(/^#token=([A-Za-z0-9_-]+)(?:&(.*))?$/);
+      if (!m) return;
+      try { localStorage.setItem(PANEL_TOKEN_KEY, m[1]); } catch (_) { /* private mode */ }
+      const rest = m[2] ? `#${m[2]}` : window.location.pathname + window.location.search;
+      history.replaceState(null, '', rest);
+    }
+    function panelToken() {
+      try { return localStorage.getItem(PANEL_TOKEN_KEY) || ''; } catch (_) { return ''; }
+    }
+    function authHeaders(extra = {}) {
+      const token = panelToken();
+      return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
+    }
+    // Runs before anything else in this script so no request goes out tokenless.
+    captureLaunchToken();
+    let panelLockShown = false;
+    function showPanelLocked() {
+      if (panelLockShown) return;
+      panelLockShown = true;
+      document.body.innerHTML = `
+        <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f14;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+          <div style="max-width:520px;padding:32px;border:1px solid #1f2937;border-radius:8px;background:#111827;">
+            <div style="font-size:18px;font-weight:600;margin-bottom:8px;">Control panel locked</div>
+            <div style="color:#9ca3af;">This panel only answers to the URL it was launched with — the one containing its
+            per-launch token. Ask your MCP client to run
+            <code style="color:#1E90FF;">resolve_control(action="open_control_panel")</code>
+            and open the URL it returns.</div>
+          </div>
+        </div>`;
+    }
     const state = {
       boot: null,
       projects: null,
@@ -5228,9 +5273,13 @@ HTML = r"""<!doctype html>
 
     async function api(path, options = {}) {
       const res = await fetch(path, {
-        headers: { 'Content-Type': 'application/json' },
         ...options,
+        headers: authHeaders({ 'Content-Type': 'application/json', ...(options.headers || {}) }),
       });
+      if (res.status === 401) {
+        showPanelLocked();
+        throw new Error('Control panel is not authorized — reopen it from your MCP client.');
+      }
       const payload = await res.json();
       if (!res.ok || payload.success === false) {
         throw new Error(payload.error || res.statusText);
@@ -6463,6 +6512,13 @@ HTML = r"""<!doctype html>
     }
 
     async function boot() {
+      if (!panelToken()) {
+        showPanelLocked();
+        return;
+      }
+      // Exchange the bearer token for the HttpOnly session cookie first so
+      // thumbnail <img> loads (which cannot carry headers) are authorized.
+      await api('/api/session', { method: 'POST', body: '{}' });
       state.boot = await api('/api/boot');
       state.activeContext = state.boot.active_context || {
         project_name: state.boot.project_name,
@@ -6627,9 +6683,10 @@ HTML = r"""<!doctype html>
         // No `limit` param: the server applies the media_analysis.inventory_limit
         // preference, and sending one here would override what the user configured.
         const query = options.silent ? '?probe=0&reuse=1' : '';
-        const headers = {};
+        const headers = authHeaders();
         if (state.mediaETag) headers['If-None-Match'] = state.mediaETag;
         const res = await fetch(`/api/resolve/media${query}`, { headers, cache: 'no-store' });
+        if (res.status === 401) { showPanelLocked(); return; }
         state.mediaLastRefresh = new Date();
         state.resolveMediaStale = false;
         if (res.status === 304) return;
@@ -8771,11 +8828,159 @@ HTML = r"""<!doctype html>
         sorted.map(b => `<option value="${escapeHtml(b)}" ${b === current ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('');
     }
 
+    let sourceSelectionFilter = 'all';
+    function matchesSourceSelection(clip) {
+      const selection = clip.user_selection || 'Unreviewed';
+      return sourceSelectionFilter === 'all'
+        || (sourceSelectionFilter === 'excluded' ? selection === 'Exclude' : selection !== 'Exclude');
+    }
+
+    // Source preview reviews the current bin/filter order using persisted corrections.
+    const sourcePreview = document.createElement('dialog');
+    sourcePreview.setAttribute('aria-label', 'Source preview');
+    sourcePreview.style.cssText = 'max-width:96vw;max-height:96vh;background:var(--bg-elevated-1);color:var(--text-primary)';
+    sourcePreview.innerHTML = `<button type="button" data-preview-close>Close</button>
+      <h3 data-preview-title></h3><div data-preview-controls>
+      <button type="button" data-preview-step="-1">← Previous</button>
+      <button type="button" data-preview-selection="Include">Include & next (I)</button>
+      <button type="button" data-preview-selection="Exclude">Exclude & next (X)</button>
+      <button type="button" data-preview-selection="Unreviewed">Unreviewed (U)</button>
+      <button type="button" data-preview-step="1">Next →</button>
+      <span>Rating:</span>${[0,1,2,3,4,5].map(n => `<button type="button" data-preview-rating="${n}" aria-label="${n ? n + ' stars' : 'Clear stars'}">${n ? '★'.repeat(n) : 'Clear'}</button>`).join('')}
+      </div><p data-preview-status role="status"></p>
+      <img data-preview-image alt="" style="display:block;max-width:90vw;max-height:70vh;object-fit:contain">`;
+    document.body.append(sourcePreview);
+    const previewImage = sourcePreview.querySelector('[data-preview-image]');
+    const previewStatus = sourcePreview.querySelector('[data-preview-status]');
+    let previewQueue = [], previewIndex = -1, previewBusy = false, previewReady = false, previewGeneration = 0;
+
+    function lockSourcePreview(busy) {
+      previewBusy = busy;
+      sourcePreview.querySelectorAll('[data-preview-controls] button').forEach(button => {
+        button.disabled = busy || (!button.dataset.previewStep && !previewReady);
+      });
+    }
+
+    function displaySourceReview(data, clip) {
+      const selection = readCorrectionValue(data.corrections, 'clip', clip.clip_id, 'user.selection') || 'Unreviewed';
+      const rating = readCorrectionValue(data.corrections, 'clip', clip.clip_id, 'user.rating') || 0;
+      clip.user_selection = selection;
+      sourcePreview.querySelectorAll('[data-preview-rating]').forEach(button => {
+        button.setAttribute('aria-pressed', String(Number(button.dataset.previewRating) === rating));
+      });
+      sourcePreview.querySelectorAll('[data-preview-selection]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.previewSelection === selection));
+      });
+      previewStatus.textContent = `${selection} · ${rating} stars — saved. ←/→ navigate; I include; X exclude; U clear selection.`;
+    }
+
+    async function showSourcePreview(index) {
+      if (previewBusy || index < 0 || index >= previewQueue.length) return;
+      previewIndex = index;
+      previewReady = false;
+      const clip = previewQueue[index], generation = ++previewGeneration;
+      lockSourcePreview(true);
+      sourcePreview.querySelector('[data-preview-title]').textContent = `${index + 1} / ${previewQueue.length} — ${clip.clip_name || clip.clip_id}`;
+      previewStatus.textContent = 'Loading preview and saved review…';
+      previewImage.style.visibility = 'hidden';
+      previewImage.alt = clip.clip_name || clip.clip_id;
+      try {
+        if (!clip.representative_frame_index) throw new Error('No analyzed frame available. Use Previous/Next to continue.');
+        const loaded = new Promise((resolve, reject) => {
+          previewImage.onload = resolve;
+          previewImage.onerror = () => reject(new Error('Preview unavailable. Use Previous/Next to continue.'));
+        });
+        previewImage.src = `/api/clips/${encodeURIComponent(clip.clip_id)}/frames/${clip.representative_frame_index}`;
+        const [data] = await Promise.all([api(`/api/clips/${encodeURIComponent(clip.clip_id)}`, {cache:'no-store'}), loaded]);
+        if (generation !== previewGeneration) return;
+        if (!data.success) throw new Error(data.error || 'Could not load saved review');
+        displaySourceReview(data, clip);
+        previewImage.style.visibility = 'visible';
+        previewReady = true;
+      } catch (error) {
+        if (generation === previewGeneration) previewStatus.textContent = error.message;
+      } finally {
+        if (generation === previewGeneration) lockSourcePreview(false);
+      }
+    }
+
+    async function saveSourceReview(field, value) {
+      if (previewBusy || !previewReady || previewIndex < 0) return;
+      const clip = previewQueue[previewIndex], generation = previewGeneration;
+      lockSourcePreview(true);
+      previewStatus.textContent = 'Saving…';
+      try {
+        const result = await api(`/api/clips/${encodeURIComponent(clip.clip_id)}/corrections`, {
+          method:'POST', body:JSON.stringify({entity_type:'clip', entity_uuid:clip.clip_id,
+            field_path:field, new_value:value, author:'control_panel', reason:'source preview review'})});
+        if (!result.success) throw new Error(result.error || 'Save failed');
+        const data = await api(`/api/clips/${encodeURIComponent(clip.clip_id)}`, {cache:'no-store'});
+        if (!data.success || readCorrectionValue(data.corrections, 'clip', clip.clip_id, field) !== value) {
+          throw new Error('Saved review could not be verified; retry before continuing.');
+        }
+        clip.user_selection = readCorrectionValue(data.corrections, 'clip', clip.clip_id, 'user.selection') || 'Unreviewed';
+        const listedClip = state.review.clipList?.clips?.find(item => item.clip_id === clip.clip_id);
+        if (listedClip) listedClip.user_selection = clip.user_selection;
+        renderReviewBin();
+        if (generation !== previewGeneration) return;
+        displaySourceReview(data, clip);
+        lockSourcePreview(false);
+        if (field === 'user.selection') {
+          if (!matchesSourceSelection(clip)) {
+            previewQueue.splice(previewIndex, 1);
+            if (previewQueue.length) await showSourcePreview(Math.min(previewIndex, previewQueue.length - 1));
+            else sourcePreview.close();
+          } else if (value !== 'Unreviewed' && previewIndex + 1 < previewQueue.length) {
+            await showSourcePreview(previewIndex + 1);
+          }
+        }
+      } catch (error) {
+        if (generation === previewGeneration) previewStatus.textContent = 'Save failed: ' + error.message;
+      } finally {
+        if (generation === previewGeneration) lockSourcePreview(false);
+      }
+    }
+
+    sourcePreview.querySelector('[data-preview-close]').onclick = () => sourcePreview.close();
+    sourcePreview.addEventListener('close', () => {
+      ++previewGeneration;
+      previewReady = false;
+      lockSourcePreview(false);
+      renderReviewBin();
+    });
+    sourcePreview.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      if (button.dataset.previewStep) showSourcePreview(previewIndex + Number(button.dataset.previewStep));
+      if (button.dataset.previewSelection) saveSourceReview('user.selection', button.dataset.previewSelection);
+      if (button.dataset.previewRating != null) saveSourceReview('user.rating', Number(button.dataset.previewRating));
+    });
+    sourcePreview.addEventListener('keydown', event => {
+      if (event.target.matches('input,textarea,select') || event.ctrlKey || event.metaKey || event.altKey) return;
+      const actions = {
+        ArrowLeft: () => showSourcePreview(previewIndex - 1),
+        ArrowRight: () => showSourcePreview(previewIndex + 1),
+        i: () => saveSourceReview('user.selection', 'Include'),
+        x: () => saveSourceReview('user.selection', 'Exclude'),
+        u: () => saveSourceReview('user.selection', 'Unreviewed'),
+      };
+      const action = actions[event.key] || actions[event.key.toLowerCase()];
+      if (action) { event.preventDefault(); event.stopPropagation(); if (!event.repeat) action(); }
+    });
+    $('reviewBinGrid').addEventListener('click', event => {
+      const button = event.target.closest('[data-source-preview]');
+      if (!button) return;
+      event.stopImmediatePropagation();
+      previewQueue = filteredClips().slice();
+      sourcePreview.showModal();
+      showSourcePreview(previewQueue.findIndex(clip => clip.clip_id === button.dataset.sourcePreview));
+    }, true);
+
     function filteredClips() {
       const data = state.review.clipList;
       if (!data || !data.clips) return [];
       const binFilter = state.review.binFilter || '';
-      return data.clips.filter(c => !binFilter || c.bin_path === binFilter);
+      return data.clips.filter(c => (!binFilter || c.bin_path === binFilter) && matchesSourceSelection(c));
     }
 
     function renderReviewBin() {
@@ -8799,8 +9004,8 @@ HTML = r"""<!doctype html>
       }
       const clips = filteredClips();
       if (!clips.length) {
-        if (state.review.binFilter) {
-          if (summary) summary.textContent = `No analyzed clips in bin "${state.review.binFilter}".`;
+        if (state.review.binFilter || sourceSelectionFilter !== 'all') {
+          if (summary) summary.textContent = 'No analyzed clips match these filters.';
           if (grid) grid.innerHTML = '';
         } else {
           if (summary) summary.textContent = 'Nothing analyzed yet.';
@@ -8817,8 +9022,8 @@ HTML = r"""<!doctype html>
       Array.from(selected).forEach(id => { if (!visibleIds.has(id)) selected.delete(id); });
       if (summary) {
         const total = data.clips.length;
-        const base = state.review.binFilter
-          ? `${clips.length} of ${total} analyzed clip${total === 1 ? '' : 's'} · bin: ${state.review.binFilter}`
+        const base = state.review.binFilter || sourceSelectionFilter !== 'all'
+          ? `${clips.length} of ${total} analyzed clip${total === 1 ? '' : 's'}${state.review.binFilter ? ' · bin: ' + state.review.binFilter : ''}`
           : `${total} analyzed clip${total === 1 ? '' : 's'} in this project\u2019s analysis root.`;
         if (selected.size > 0) {
           summary.innerHTML = `<span>${escapeHtml(base)}</span>
@@ -8850,8 +9055,9 @@ HTML = r"""<!doctype html>
               <span class="select-box">${isSelected ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>' : ''}</span>
             </button>
             ${thumb}
+            <button type="button" class="secondary" data-source-preview="${escapeHtml(clip.clip_id || '')}">Enlarge / review</button>
             <div class="review-clip-card-name">${escapeHtml(clip.clip_name || '')}</div>
-            <div class="review-clip-card-meta"><span>${dur}</span><span>${shots}</span>${primaryUse}${chip}</div>
+            <div class="review-clip-card-meta"><span>${dur}</span><span>${shots}</span>${primaryUse}${chip}<span class="review-chip">${escapeHtml(clip.user_selection || 'Unreviewed')}</span></div>
             ${clip.clip_summary_oneliner ? `<div class="review-clip-card-oneliner">${escapeHtml(clip.clip_summary_oneliner)}</div>` : ''}
           </div>`;
         }).join('');
@@ -11430,6 +11636,7 @@ HTML = r"""<!doctype html>
       openClipDetail(card.dataset.clipId).catch(alertError);
     });
     $('reviewBinGrid').addEventListener('keydown', event => {
+      if (event.target.closest('[data-source-preview]')) return;
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const card = event.target.closest('.review-clip-card');
       if (card && card.dataset.clipId) {
@@ -11593,7 +11800,7 @@ HTML = r"""<!doctype html>
       if (!Array.isArray(clipIds) || !clipIds.length) return;
       const result = await fetch('/api/clips/export', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ clip_ids: clipIds, format }),
       });
       if (!result.ok) {
@@ -11834,6 +12041,10 @@ HTML = r"""<!doctype html>
     $('reviewSemanticCheckbox')?.addEventListener('change', () => {
       const q = $('reviewSearchInput').value.trim();
       if (q) runReviewSearch(q).catch(alertError);
+    });
+    $('sourceSelectionFilter').addEventListener('change', event => {
+      sourceSelectionFilter = event.target.value;
+      renderReviewBin();
     });
     // Bin dropdown.
     $('reviewBinFilter').addEventListener('change', event => {
@@ -13382,7 +13593,10 @@ def _v2_clip_summary_card(clip_slug: str, clip_dir: str, report: Dict[str, Any])
     if not isinstance(oneliner, str) or not oneliner:
         oneliner = summary[:140] + ("…" if len(summary) > 140 else "")
     rep_index = _v2_pick_representative_frame_index(report)
+    corrections = _v2_read_corrections_for_dir(clip_dir).get("current", {})
+    selection = corrections.get(f"clip:{clip_block.get('clip_id')}:user.selection", {}).get("value", "Unreviewed")
     return {
+        "user_selection": selection,
         "clip_id": clip_block.get("clip_id"),
         "clip_slug": clip_slug,
         "clip_dir": clip_dir,
@@ -13887,6 +14101,12 @@ def apply_clip_correction(project_root: str, clip_id: str, body: Dict[str, Any])
     clip_dir = _v2_find_clip_dir(project_root, clip_id)
     if not clip_dir:
         return {"success": False, "error": f"No analyzed clip found for id={clip_id}"}
+    field_path = body.get("field_path") or body.get("fieldPath")
+    value = body.get("new_value") if "new_value" in body else body.get("newValue", body.get("value"))
+    if field_path == "user.selection" and value not in ("Include", "Exclude", "Unreviewed"):
+        return {"success": False, "error": "Selection must be Include, Exclude, or Unreviewed"}
+    if field_path == "user.rating" and (type(value) is not int or not 0 <= value <= 5):
+        return {"success": False, "error": "Rating must be an integer from 0 to 5"}
     from src.server import _v2_update_field
     entity_type = body.get("entity_type") or body.get("entityType") or "shot"
     params: Dict[str, Any] = dict(body)
@@ -14429,6 +14649,100 @@ def _request_is_loopback(handler: BaseHTTPRequestHandler) -> bool:
     return addr in {"127.0.0.1", "::1", "localhost"}
 
 
+# ─── Panel request gate ───────────────────────────────────────────────────────
+# Every request passes through Handler._gate() before any route runs:
+#   1. Host header must name a loopback host  → defeats DNS rebinding.
+#   2. Origin header (when present) must be a loopback origin → defeats CSRF
+#      from any web page (browsers always attach Origin to cross-site POSTs).
+#   3. POST bodies must be application/json → a cross-site form post can't
+#      satisfy it, and a cross-site fetch() with that header needs a CORS
+#      preflight, which this server never answers.
+#   4. Everything except the static shell at "/" needs the panel bearer token
+#      (Authorization header, or the HttpOnly cookie set by POST /api/session
+#      so <img> loads work). The token is generated per launch and handed to
+#      the browser in the URL fragment, which never reaches the server.
+PANEL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+PANEL_PUBLIC_GET_PATHS = frozenset({"/"})
+PANEL_COOKIE_NAME = "davinci_panel_token"
+PANEL_TOKEN_ENV = "DAVINCI_PANEL_TOKEN"
+
+
+def resolve_panel_token() -> str:
+    """Token from $DAVINCI_PANEL_TOKEN (set by the MCP launcher) or a fresh one."""
+    return os.environ.get(PANEL_TOKEN_ENV) or secrets.token_urlsafe(32)
+
+
+def _valid_port(port: str) -> bool:
+    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
+def _host_header_name(value: Optional[str]) -> str:
+    """Return the host part of a valid Host header (port validated & stripped, lowercased)."""
+    raw = (value or "").strip().lower()
+    if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        rest = raw[end + 1 :]
+        if rest == "":
+            return raw[: end + 1]
+        if rest.startswith(":") and _valid_port(rest[1:]):
+            return raw[: end + 1]
+        return ""
+    if ":" in raw:
+        host, _, port = raw.partition(":")
+        if not host or ":" in port or not _valid_port(port):
+            return ""
+        return host
+    return raw
+
+
+def _host_is_loopback(value: Optional[str]) -> bool:
+    return _host_header_name(value) in PANEL_LOOPBACK_HOSTS
+
+
+def _origin_is_loopback(value: Optional[str]) -> bool:
+    raw = (value or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
+        return False
+    return _host_is_loopback(parsed.netloc)
+
+
+def _cookie_value(cookie_header: Optional[str], name: str) -> Optional[str]:
+    for part in (cookie_header or "").split(";"):
+        key, sep, val = part.strip().partition("=")
+        if sep and key.strip() == name:
+            return val.strip()
+    return None
+
+
+def _same_secret(provided: str, expected: str) -> bool:
+    return secrets.compare_digest(
+        provided.encode("utf-8", "surrogatepass"),
+        expected.encode("utf-8"),
+    )
+
+
+def _request_presents_token(handler: BaseHTTPRequestHandler, token: str) -> bool:
+    if not token:
+        return False
+    auth = handler.headers.get("Authorization") or ""
+    if auth.startswith("Bearer ") and _same_secret(auth[len("Bearer "):].strip(), token):
+        return True
+    cookie = _cookie_value(handler.headers.get("Cookie"), PANEL_COOKIE_NAME)
+    return bool(cookie) and _same_secret(cookie, token)
+
+
 def _launch_claude_code_terminal() -> Dict[str, Any]:
     """Open a Terminal/iTerm window at the MCP server's project root running
     the ``claude`` CLI. macOS only — other platforms return a clipboard-only
@@ -14449,30 +14763,44 @@ def _launch_claude_code_terminal() -> Dict[str, Any]:
     try:
         check = subprocess.run(
             ["osascript", "-e", 'application "iTerm" is running'],
-            capture_output=True, text=True, timeout=8,
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=8,
         )
         iterm_running = (check.stdout or "").strip().lower() == "true"
     except Exception:
         iterm_running = False
+    # The command (repo path + claude binary) reaches the script as a run
+    # handler argument, never as interpolated AppleScript source, so a `"` or
+    # backslash in either path cannot break out of a string literal.
     if iterm_running:
-        script = (
-            'tell application "iTerm"\n'
-            '  activate\n'
-            f'  create window with default profile command "{cmd}"\n'
-            'end tell'
-        )
+        script_lines = [
+            "on run argv",
+            'tell application "iTerm"',
+            "activate",
+            "create window with default profile command (item 1 of argv)",
+            "end tell",
+            "end run",
+        ]
     else:
-        escaped = cmd.replace("\\", "\\\\").replace('"', '\\"')
-        script = (
-            'tell application "Terminal"\n'
-            '  activate\n'
-            f'  do script "{escaped}"\n'
-            'end tell'
-        )
+        script_lines = [
+            "on run argv",
+            'tell application "Terminal"',
+            "activate",
+            "do script (item 1 of argv)",
+            "end tell",
+            "end run",
+        ]
+    argv = ["osascript"]
+    for line in script_lines:
+        argv += ["-e", line]
+    argv += ["--", cmd]
     try:
         proc = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=15,
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15,
         )
         if proc.returncode != 0:
             return {"success": False, "error": (proc.stderr or "").strip() or "osascript failed"}
@@ -14492,18 +14820,33 @@ def _native_directory_picker(initial: Optional[str] = None) -> Dict[str, Any]:
     to expose a filesystem path.
     """
     initial_dir = initial if initial and os.path.isdir(initial) else os.path.expanduser("~")
+    # Absolute so a caller-supplied relative name can never start with "-".
+    initial_dir = os.path.abspath(initial_dir)
     if sys.platform == "darwin":
         # AppleScript picker — works without a Python Tk binding installed.
-        script = (
-            'tell application "System Events" to activate\n'
-            f'set chosenFolder to choose folder with prompt "Select a folder" default location POSIX file "{initial_dir}"\n'
-            'POSIX path of chosenFolder'
-        )
+        # The start directory comes from the HTTP request, so it is passed to
+        # the script's run handler as argv and never spliced into the script
+        # source: a directory name containing `"` would otherwise close the
+        # string literal and inject AppleScript (e.g. `do shell script`).
+        script_lines = [
+            "on run argv",
+            'tell application "System Events" to activate',
+            'set chosenFolder to choose folder with prompt "Select a folder" '
+            "default location (POSIX file (item 1 of argv))",
+            "return POSIX path of chosenFolder",
+            "end run",
+        ]
+        argv = ["osascript"]
+        for line in script_lines:
+            argv += ["-e", line]
+        argv += ["--", initial_dir]
         try:
             import subprocess
             proc = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=120,
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=120,
             )
             if proc.returncode != 0:
                 stderr = (proc.stderr or "").strip()
@@ -14730,7 +15073,15 @@ def _mcp_install_payload(client_id: str) -> Dict[str, Any]:
         )
     except Exception as exc:
         return {"success": False, "error": str(exc)}
-    return {"success": bool(ok), "message": message, "client_id": client_id}
+    # Same gap as install.py: writing the client entry does not install the
+    # Node packages the live subtitle preset path imports (issue #297).
+    node_deps = "not provisioned"
+    try:
+        project_dir = os.path.dirname(os.path.dirname(os.path.abspath(paths["server_path"])))
+        node_deps = installer.provision_advanced_node_deps(project_dir)
+    except Exception as exc:
+        node_deps = f"npm install failed: {exc}"
+    return {"success": bool(ok), "message": message, "client_id": client_id, "node_deps": node_deps}
 
 
 def _mcp_uninstall_payload(client_id: str) -> Dict[str, Any]:
@@ -15074,7 +15425,11 @@ def _run_advanced_bridge(surface: str, op: str, args: Optional[Dict[str, Any]] =
         # stdin=DEVNULL: never let a child race-read a protocol/stdin stream (api_truth).
         proc = subprocess.run(
             [node, bridge, str(surface), str(op), json.dumps(args or {})],
-            capture_output=True, text=True, timeout=timeout,
+            # The bridge answers in JSON that carries clip and project names;
+            # decoding those with the locale codepage is how a non-ASCII name
+            # turns a working panel call into a UnicodeDecodeError (#153).
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
             stdin=subprocess.DEVNULL, cwd=_advanced_root(),
         )
     except subprocess.TimeoutExpired:
@@ -15155,6 +15510,7 @@ def _inventory_prefs() -> Tuple[int, Optional[set]]:
 
 class Handler(BaseHTTPRequestHandler):
     state: DashboardState
+    token: str = ""
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -15243,14 +15599,78 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _gate(self) -> bool:
+        """Run the request through the panel security gate; False = already answered."""
+        path = urlparse(self.path).path
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or not _host_is_loopback(hosts[0]):
+            self._json(
+                {"success": False, "error": "Rejected: Host header is not a loopback host (DNS-rebinding guard)."},
+                HTTPStatus.FORBIDDEN,
+            )
+            return False
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1 or (origins and not _origin_is_loopback(origins[0])):
+            self._json(
+                {"success": False, "error": "Rejected: cross-site origin (CSRF guard)."},
+                HTTPStatus.FORBIDDEN,
+            )
+            return False
+        if self.command == "POST":
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._json(
+                    {"success": False, "error": "POST requests must be Content-Type: application/json."},
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return False
+        if self.command == "GET" and path in PANEL_PUBLIC_GET_PATHS:
+            return True
+        if _request_presents_token(self, getattr(self, "token", "") or ""):
+            return True
+        # The launcher probes this on 401 to recognise a live panel + its version
+        # without a token, so the payload names itself.
+        self._json(
+            {
+                "success": False,
+                "error": "unauthorized: this control panel requires its launch token. "
+                         "Reopen it from your MCP client (resolve_control action=open_control_panel) "
+                         "and use the returned URL.",
+                "panel": "davinci-resolve-mcp",
+                "mcp_version": _mcp_version(),
+            },
+            HTTPStatus.UNAUTHORIZED,
+        )
+        return False
+
+    def _set_session_cookie(self) -> None:
+        """POST /api/session (bearer-authenticated) → HttpOnly cookie for <img> loads."""
+        raw = json.dumps({"success": True}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header(
+            "Set-Cookie",
+            f"{PANEL_COOKIE_NAME}={self.token}; Path=/; HttpOnly; SameSite=Strict",
+        )
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_GET(self) -> None:
         try:
+            if not self._gate():
+                return
             self._route_get()
         except Exception as exc:  # pragma: no cover - runtime safety for dashboard users
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self) -> None:
         try:
+            if not self._gate():
+                return
+            if urlparse(self.path).path == "/api/session":
+                self._set_session_cookie()
+                return
             self._route_post()
         except Exception as exc:  # pragma: no cover
             self._json({"success": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -15920,9 +16340,36 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"success": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
 
 
+def _loopback_host(value: str) -> str:
+    """argparse type: the panel binds loopback only — anything else is refused."""
+    if value not in PANEL_LOOPBACK_HOSTS:
+        raise argparse.ArgumentTypeError(
+            f"control panel host must be loopback (127.0.0.1 / localhost / ::1), got {value!r} — "
+            "the panel is a single-user local UI and is never bound to a routable interface"
+        )
+    return value
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def make_panel_server(host: str, port: int, handler: type) -> ThreadingHTTPServer:
+    """Bind the panel. ThreadingHTTPServer is AF_INET, so `::1` needs the v6 class."""
+    bind = host.strip("[]")
+    server_cls = _IPv6ThreadingHTTPServer if ":" in bind else ThreadingHTTPServer
+    return server_cls((bind, port), handler)
+
+
+def panel_url_host(host: str) -> str:
+    """Host as it goes in a URL: an IPv6 literal must be bracketed."""
+    bind = host.strip("[]")
+    return f"[{bind}]" if ":" in bind else bind
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the local Resolve MCP control panel.")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="127.0.0.1", type=_loopback_host)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--project-name", default="Dashboard Analysis")
     parser.add_argument("--project-id", default="dashboard")
@@ -15955,10 +16402,15 @@ def main() -> None:
     args = parse_args()
     state = DashboardState(args.project_name, args.project_id, args.analysis_root)
     Handler.state = state
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.host}:{args.port}"
-    print(f"DaVinci Resolve MCP: {url}")
-    print(f"Project analysis root: {state.project_root}")
+    Handler.token = resolve_panel_token()
+    server = make_panel_server(args.host, args.port, Handler)
+    # The token rides in the URL fragment: browsers keep fragments client-side,
+    # so it never appears in a request line, proxy log, or Referer.
+    url = f"http://{panel_url_host(args.host)}:{args.port}/#token={Handler.token}"
+    # flush: under --no-open the URL (with its token) is the only handle the
+    # operator gets, and a piped/redirected stdout would otherwise hold it back.
+    print(f"DaVinci Resolve MCP: {url}", flush=True)
+    print(f"Project analysis root: {state.project_root}", flush=True)
     threading.Thread(target=_warm_inventory_cache, args=(state.project_root,), daemon=True).start()
     if args.open:
         webbrowser.open(url)

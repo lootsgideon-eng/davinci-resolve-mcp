@@ -128,6 +128,8 @@ const relayoutSchema = z
     originX: z.number().int().optional().describe('Clean-row start x (default 290 — matches native Cleanup Node Graph)'),
     originY: z.number().int().optional().describe('Clean-row y (default 428)'),
     spacingX: z.number().int().optional().describe('Clean-row x spacing (default 495)'),
+    spacingY: z.number().int().optional().describe('Lane pitch for stacked branches (default 178; unmeasured against native Cleanup on mixers)'),
+    layout: z.enum(['topology', 'row']).optional().describe('topology (default): rank by wiring, stack branches; row: single row in list order'),
   })
   .refine((a) => a.drxPath || a.content, { message: 'provide drxPath or content' });
 
@@ -245,9 +247,29 @@ const generateSchema = z.object({
         "params obey it — no per-control cases): space:'ui' (DEFAULT) = Resolve panel numbers " +
         '(lift/gamma ~+/-0.05, gain ~0.90-1.10, offset panel-delta, saturation 0-100/50=neutral); scaled ' +
         "internally (lift x2, gamma x4, gain x1, offset x0.04, sat /50). space:'drx' = raw DRX-internal " +
-        'units (wheels raw, saturation ~1.0 neutral) for lossless/programmatic callers.'
+        'units (wheels raw, saturation ~1.0 neutral) for lossless/programmatic callers. lumMixSlider ' +
+        '(panel 0-100): unset = 0 whenever a wheel R/G/B channel moves, so R/G/B act per channel; at ' +
+        "Resolve's default 100 they preserve luminance and equal R/G/B renders unchanged. Use the " +
+        'wheel master to brighten or darken.'
     ),
   metadata: z.object({}).passthrough().optional().describe('Optional { label, width, height } metadata'),
+  target: z
+    .enum(['clip', 'timeline'])
+    .optional()
+    .describe(
+      "'clip' (default) writes the grade as a clip grade. 'timeline' writes it as the timeline grade " +
+        "(<pTrackVer>), for graph.apply_grade_from_drx with source='timeline'; a clip-target file applied to " +
+        'the timeline is refused (DRX_NO_TIMELINE_GRADE).'
+    ),
+  resolveVersion: z
+    .union([z.number().int().min(1), z.string()])
+    .optional()
+    .describe(
+      "Resolve version the file is for, as a major number (21) or a version string ('21.0.4'). From 21 on, " +
+        'circle and linear power windows are written in the Resolve 21 form (corrector type 0x10004, full parameter ' +
+        'set), which renders on Resolve 21; the older form loads there but renders an empty mask. Default: the ' +
+        'Resolve 19 form. Not live-verified here; the format comes from justhung69/resolve-mcp.'
+    ),
   outputPath: z.string().optional().describe('If set, write the .drx here'),
 });
 
@@ -481,6 +503,22 @@ function normalizeGradeParams(gp = {}, warnings = null) {
       out[w] = scaled;
     }
   }
+  // Lum Mix: panel 0–100, stored /100. Left unset, the encoder writes 0 whenever a lift/gamma/
+  // gain R/G/B channel moves, so the channels act as per-channel multipliers. Render-measured on
+  // Studio 21.0.4.5 (2026-10-19): Lum Mix cancels that share of an equal R/G/B move on luma,
+  // linearly (gain R=G=B 1.6 on grey 127.6: Lum Mix 0 → 204.1, 50 → 165.9, 100 → 127.6), so
+  // say so when a caller asks for that combination.
+  if (space === 'ui' && typeof out.lumMixSlider === 'number') out.lumMixSlider /= 100;
+  if (typeof out.lumMixSlider === 'number' && out.lumMixSlider > 0 && Array.isArray(warnings)) {
+    for (const [w, neutral] of [['lift', 0], ['gamma', 0], ['gain', 1]]) {
+      const v = out[w];
+      if (v && typeof v.r === 'number' && v.r === v.g && v.g === v.b && Math.abs(v.r - neutral) > 1e-6) {
+        const pct = Math.round(out.lumMixSlider * 100);
+        warnings.push(`${w} R=G=B=${v.r} with Lum Mix ${pct}: Resolve cancels ${pct}% of an equal R/G/B move ` +
+          `on luma (100 renders unchanged); use ${w}.master, or leave lumMixSlider unset for per-channel ${w}.`);
+      }
+    }
+  }
   // Controls the ENCODER stores as UI/50 (it expects panel-scale 0–100): saturation and the
   // two soft-clip softness params. In UI space, pass 0–100 as-is (the encoder ÷50s downstream).
   // In DRX space the caller supplies the raw internal float, so pre-multiply ×50 to cancel the
@@ -682,7 +720,12 @@ export const drxTool = {
     if (action === 'generate') {
       const p = generateSchema.parse(args);
       const warnings = [];
-      const out = await drxGenerator().generateDRX(normalizeGradeParams(p.gradeParams, warnings), p.metadata || {});
+      const metadata = {
+        ...(p.metadata || {}),
+        ...(p.target ? { target: p.target } : {}),
+        ...(p.resolveVersion !== undefined ? { resolveVersion: p.resolveVersion } : {}),
+      };
+      const out = await drxGenerator().generateDRX(normalizeGradeParams(p.gradeParams, warnings), metadata);
       const content = typeof out === 'string' ? out : out?.content || out?.drxContent;
       const warn = warnings.length ? { warnings } : {};
       if (p.outputPath && content) {
@@ -815,10 +858,12 @@ export const drxTool = {
         originX: p.originX,
         originY: p.originY,
         spacingX: p.spacingX,
+        spacingY: p.spacingY,
+        layout: p.layout,
       });
       // Splice the new Body into the ORIGINAL envelope (byte-lossless outside the
       // position varints — labels, keyframes, OFX, still metadata all pass through).
-      const out = xml.replace(m[0], `<Body>${r.bodyHex}</Body>`);
+      const out = xml.replace(m[0], () => `<Body>${r.bodyHex}</Body>`);
       // Guard: the rewrite must not change the node count (silent-corruption check).
       const reparsed = await drxParser().parseDRXContent(out);
       if ((reparsed.nodes || []).length !== r.nodeCount) {
@@ -826,9 +871,9 @@ export const drxTool = {
       }
       if (p.outPath) {
         await fs.writeFile(p.outPath, out);
-        return { outPath: p.outPath, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions };
+        return { outPath: p.outPath, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions, layout: r.meta };
       }
-      return { content: out, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions };
+      return { content: out, nodeCount: r.nodeCount, positionsBefore: before, positions: r.positions, layout: r.meta };
     }
 
     if (action === 'contrast_normalize') {

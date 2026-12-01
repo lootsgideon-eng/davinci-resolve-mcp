@@ -3,8 +3,7 @@ name: resolve-edit
 description: Editing, cutting, trimming, pacing, and timeline restructuring in the DaVinci Resolve MCP. Apply when duplicating/moving clips, copying ranges, building variants, tightening or restructuring a cut, editing selects, or generating an editorial changelist/turnover — live in a running Resolve OR offline against .drt timeline files. Routes to the live edit tools, the offline editorial tools, and the project's editorial craft guidance.
 ---
 
-# Resolve Timeline Edit — Claude Code Skill
-
+# Resolve Timeline Edit
 Bridges editorial *craft* to this repo's *tools*. Open the right manual; don't
 re-derive it here.
 
@@ -137,8 +136,10 @@ stammered restart. These work on the words instead and are complementary to
 ## Offline editorial (`editorial` actions)
 
 - `parse_interchange` — EDL / OTIO / XMEML (AAF = an honest refuse, not a fake).
-- `turnover_changelist` — moved / retimed / replaced / new / gone between two
-  cuts, with timing silent-lie guards (it flags what it cannot verify).
+- `turnover_changelist` — moved / retimed / trimmed / replaced / new / gone between
+  two cuts PLUS the junction diff (transitions added / dropped / changed, fade
+  in/out, span deltas — carrier lines and BL fade legs never read as sources),
+  with timing silent-lie guards (it flags what it cannot verify).
 - `conform_manifest`, `marker_roundtrip`.
 
 Use these to answer "what changed between v3 and v4" or to hand a conform an

@@ -6,17 +6,31 @@
  * verify. The schema map is Resolve 21 / ProjectVersion 17 (the design notes design notes);
  * the column guard refuses rather than corrupting if the schema differs.
  *
- * Needs the optional native dep `better-sqlite3` (lazy).
+ * Uses optional better-sqlite3 or node:sqlite (lazy, compatible adapter).
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+import { requireBetterSqlite3 } from './capabilities.mjs';
 
 export const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
+
+/**
+ * The other Studio layout. A stock modern Studio install on macOS keeps its
+ * local library under "Resolve Project Library", not "Resolve Disk Database"
+ * (issue #169, confirmed on Studio 21.0.4.5: every local project sits at
+ * Resolve Project Library/Resolve Projects/Users/<dbuser>/Projects/<name>/).
+ * The recursive walk already spans the Users/<dbuser>/Projects segment, so
+ * listing the root is all that is needed. Which root exists depends on how
+ * and when the library was created — search both, dedupe, never guess.
+ */
+export const PROJECT_LIBRARY_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Project Library/Resolve Projects');
 
 /**
  * The FREE edition ships from the App Store and runs SANDBOXED, so its project
@@ -29,9 +43,8 @@ export const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support
  * Project.db found", sending exactly the users the in-app bridge exists to serve
  * hunting for a path they have no reason to know.
  *
- * macOS-only: the sandbox container is an Apple construct. Where the free
- * edition keeps its library on Windows and Linux is NOT verified here, so
- * nothing is guessed for those platforms — pass `projectDb` explicitly there.
+ * macOS-only: the sandbox container is an Apple construct. Windows/Linux
+ * use the platform roots returned by projectLibraryRoots below.
  */
 export const LITE_DB_ROOT = path.join(
   os.homedir(),
@@ -39,14 +52,127 @@ export const LITE_DB_ROOT = path.join(
 );
 
 /** Every root searched when resolving a project by name, Studio first. */
-export const DB_ROOTS = [DISK_DB_ROOT, LITE_DB_ROOT];
+export function projectLibraryRoots(platform = process.platform, home = os.homedir(), env = process.env) {
+  const join = platform === 'win32' ? path.win32.join : path.posix.join;
+  const libraries = (base) => ['Resolve Project Library', 'Resolve Disk Database']
+    .map((name) => join(base, name, 'Resolve Projects'));
+  if (platform === 'win32') return libraries(join(env.APPDATA || join(home, 'AppData', 'Roaming'),
+    'Blackmagic Design', 'DaVinci Resolve', 'Support'));
+  if (platform === 'linux') return libraries(join(home, '.local', 'share', 'DaVinciResolve'));
+  return [DISK_DB_ROOT, PROJECT_LIBRARY_ROOT, LITE_DB_ROOT];
+}
+export const DB_ROOTS = projectLibraryRoots();
+
+/**
+ * Filter roots to the ones that answer a readdir within `deadlineMs`.
+ *
+ * macOS can render a path UNRESPONSIVE at the filesystem level — measured
+ * live 2026-08-30: `ls` on the Lite sandbox container hung indefinitely
+ * (File-Provider/container materialization), which made every projectName
+ * lookup and the test suite hang with it. A hung readdir cannot be
+ * cancelled; the race abandons it (one leaked threadpool op) and reports the
+ * root as skipped so the caller can say WHERE it could not look.
+ * Returns { roots, skipped: [{root, reason}] }.
+ */
+export async function responsiveRoots(roots = DB_ROOTS, deadlineMs = 3000) {
+  const fsp = require('node:fs/promises');
+  const results = await Promise.all(
+    roots.map(async (root) => {
+      try {
+        const answer = fsp
+          .readdir(root)
+          .then(() => 'ok', (err) => (err && err.code === 'ENOENT' ? 'absent' : 'error'));
+        const timer = new Promise((resolve) => {
+          const t = setTimeout(() => resolve('timeout'), deadlineMs);
+          if (t.unref) t.unref();
+        });
+        const outcome = await Promise.race([answer, timer]);
+        return { root, outcome };
+      } catch {
+        return { root, outcome: 'error' };
+      }
+    }),
+  );
+  return {
+    roots: results.filter((r) => r.outcome === 'ok' || r.outcome === 'absent').map((r) => r.root),
+    skipped: results
+      .filter((r) => r.outcome === 'timeout')
+      .map((r) => ({ root: r.root, reason: `unresponsive after ${deadlineMs}ms (hung filesystem path — skipped)` })),
+  };
+}
 
 export function loadSqlite() {
+  // A successful require alone doesn't detect a native ABI mismatch: the
+  // bindings are loaded by the constructor. Probe before selecting a backend.
   try {
-    return require('better-sqlite3');
-  } catch {
-    throw new Error("Project.db patching needs the optional native dep 'better-sqlite3'. Install: npm i better-sqlite3");
+    const Database = requireBetterSqlite3('Project.db patching');
+    const probe = new Database(':memory:');
+    probe.close();
+    return Database;
+  } catch (nativeError) {
+    // DatabaseSync shipped in 22.13, but snapshotBackup needs sqlite.backup(),
+    // added in 22.16 (23.8 on the 23 line). Without it a write would fail only
+    // after opening the database, with "backup is not a function".
+    let builtin;
+    try { builtin = require('node:sqlite'); } catch { builtin = null; }
+    if (typeof builtin?.backup !== 'function') {
+      throw new Error(`${nativeError.message} Alternatively use Node 22.16+ (or 23.8+), whose node:sqlite provides backup().`);
+    }
+    return BuiltinSqlite;
   }
+}
+
+// Small better-sqlite3-compatible surface used by Project.db consumers. Keep
+// rows as ordinary objects and blobs as Buffers on either backend.
+export class BuiltinSqlite {
+  constructor(filename, { readonly = false } = {}) {
+    const { DatabaseSync } = require('node:sqlite');
+    this.db = new DatabaseSync(filename, { readOnly: readonly, enableForeignKeyConstraints: false });
+  }
+  exec(sql) { this.db.exec(sql); return this; }
+  close() { this.db.close(); }
+  prepare(sql) {
+    const stmt = this.db.prepare(sql);
+    const row = (r) => r && Object.fromEntries(Object.entries(r)
+      .map(([k, v]) => [k, v instanceof Uint8Array ? Buffer.from(v) : v]));
+    return { get: (...args) => row(stmt.get(...args)),
+      all: (...args) => stmt.all(...args).map(row), run: (...args) => stmt.run(...args) };
+  }
+  transaction(fn) {
+    return (...args) => {
+      this.exec('BEGIN IMMEDIATE');
+      try { const result = fn(...args); this.exec('COMMIT'); return result; }
+      catch (error) { this.exec('ROLLBACK'); throw error; }
+    };
+  }
+  backup(filename) { return require('node:sqlite').backup(this.db, filename); }
+}
+
+/** Verify the process is gone; a caller assertion alone is not sufficient. */
+export function requireResolveQuit(opts) {
+  requireClosed(opts);
+  if (resolveRunning()) throw new Error('Fully QUIT Resolve before subtitle/retime database writes (Resolve is running).');
+}
+
+function resolveRunning() {
+  const win = process.platform === 'win32';
+  // Filter on Windows: an unfiltered tasklist took >5 s on a busy laptop (measured
+  // 2026-10-19, ~230 processes) and timed out, refusing every write; filtered: ~1 s.
+  const result = childProcess.spawnSync(win ? 'tasklist.exe' : 'ps',
+    win ? ['/FI', 'IMAGENAME eq Resolve.exe', '/FO', 'CSV', '/NH'] : ['-A', '-o', 'comm='],
+    { encoding: 'utf8', timeout: 20000, windowsHide: true });
+  if (result.error || result.status !== 0) throw new Error('Cannot verify Resolve is quit; refusing database write.');
+  return result.stdout.split(/\r?\n/).some((line) => win
+    ? /^"Resolve\.exe",/i.test(line.trim())
+    : /(^|\/)resolve(?:\.exe)?$/i.test(line.trim()));
+}
+
+/** SQLite snapshot includes committed WAL pages; never overwrite an older backup. */
+export async function snapshotBackup(dbPath) {
+  const filename = `${dbPath}.subtitle-${Date.now()}-${randomUUID()}.bak`;
+  const db = openGuarded(dbPath);
+  try { await db.backup(filename); } finally { db.close(); }
+  return filename;
 }
 
 /**
@@ -74,18 +200,24 @@ export function findProjectDb(projectName, root = DISK_DB_ROOT) {
   return hits;
 }
 
-export function resolveDbPath({ projectDb, projectName }) {
+export function resolveDbPath({ projectDb, projectName, roots, skippedRoots = [] }) {
   if (projectDb) return projectDb;
   if (!projectName) throw new Error('provide projectDb (path) or projectName');
+  const searchRoots = roots || DB_ROOTS;
   // Deduplicate: a project present under both roots must not read as ambiguous
   // just because the same file was found twice.
-  const hits = [...new Set(DB_ROOTS.flatMap((root) => findProjectDb(projectName, root)))];
+  const hits = [...new Set(searchRoots.flatMap((root) => findProjectDb(projectName, root)))];
   if (!hits.length) {
     throw new Error(
-      `no Project.db found for project "${projectName}". Searched the Studio library ` +
-      `(${DISK_DB_ROOT}) and the sandboxed free-edition library (${LITE_DB_ROOT}). ` +
+      `no Project.db found for project "${projectName}". Searched: ` +
+      `${searchRoots.join(', ')}. ` +
+      (skippedRoots.length
+        ? `SKIPPED unresponsive root(s): ${skippedRoots.map((r) => r.root).join(', ')} — ` +
+          'a hung filesystem path (File Provider / sandbox container); its projects ' +
+          'are invisible until macOS unwedges it. '
+        : '') +
       'If Resolve keeps its projects elsewhere — a relocated library, a network/Postgres ' +
-      'database, or the free edition on Windows/Linux — pass projectDb with the full path.',
+      'database — pass projectDb with the full local SQLite path (Postgres is not a Project.db file).',
     );
   }
   if (hits.length > 1) {
@@ -101,19 +233,22 @@ export function openGuarded(dbPath, { writable = false, table, column } = {}) {
   const Database = loadSqlite();
   if (!fs.existsSync(dbPath)) throw new Error(`Project.db not found: ${dbPath}`);
   const db = new Database(dbPath, { readonly: !writable });
-  if (table && column) {
-    // Quote the table identifier — Resolve tables like "ListMgt::LmVersion" contain "::" which is an
-    // illegal token unquoted (the PRAGMA would fail with "unrecognized token: :").
-    const cols = db
-      .prepare(`PRAGMA table_info("${String(table).replace(/"/g, '""')}")`)
-      .all()
-      .map((c) => c.name);
-    if (!cols.includes(column)) {
-      db.close();
-      throw new Error(`${table}.${column} not found — unsupported Project.db schema/version; refusing to patch.`);
+  try {
+    if (table && column) {
+      // Quote identifiers: Resolve table names can contain "::".
+      const cols = db
+        .prepare(`PRAGMA table_info("${String(table).replace(/"/g, '""')}")`)
+        .all()
+        .map((c) => c.name);
+      if (!cols.includes(column)) {
+        throw new Error(`${table}.${column} not found — unsupported Project.db schema/version; refusing to patch.`);
+      }
     }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  return db;
 }
 
 export function backup(dbPath) {

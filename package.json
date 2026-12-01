@@ -1,6 +1,6 @@
 {
   "name": "davinci-resolve-mcp",
-  "version": "2.97.3",
+  "version": "5.7.8",
   "description": "NPM bootstrapper for the DaVinci Resolve MCP Server.",
   "license": "MIT",
   "author": "Samuel Gursky <samgursky@gmail.com>",
@@ -18,20 +18,19 @@
     "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.27.1",
-    "adm-zip": "^0.5.16",
-    "fast-xml-parser": "^5.7.3",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "adm-zip": "^0.6.0",
+    "fast-xml-parser": "^5.11.2",
     "fzstd": "^0.1.1",
-    "jszip": "^3.10.1",
-    "uuid": "^9.0.0",
-    "zod": "^3.25.76",
+    "jszip": "^3.10.2",
+    "zod": "^4.6.7",
     "zstd-codec": "^0.1.5"
   },
   "optionalDependencies": {
-    "better-sqlite3": "^11.0.0",
-    "js-yaml": "^4.1.0",
-    "pg": "^8.11.0",
-    "sharp": "^0.33.0"
+    "better-sqlite3": "^11.10.0",
+    "js-yaml": "^4.3.2",
+    "pg": "^8.23.1",
+    "sharp": "^0.35.4"
   },
   "files": [
     "bin/",
@@ -39,12 +38,16 @@
     "resolve-advanced/server/**/*.mjs",
     "resolve-advanced/server/**/*.py",
     "resolve-advanced/vendor/**",
+    "resolve-advanced/assets/**",
+    "!resolve-advanced/vendor/conform-qc/__fixtures__/**",
     "resolve-advanced/package.json",
     "resolve-advanced/README.md",
     "docs/**/*.md",
     "docs/reference/resolve_scripting_api.txt",
+    "docs/reference/DaVinciResolveScript.pyi",
     "examples/**/*.md",
     "scripts/**/*.py",
+    "scripts/edit_subtitle_timeline.mjs",
     "install.py",
     "README.md",
     "CHANGELOG.md",
@@ -66,7 +69,7 @@
     "post-production"
   ],
   "engines": {
-    "node": ">=18.17"
+    "node": ">=20.9"
   },
   "publishConfig": {
     "access": "public"

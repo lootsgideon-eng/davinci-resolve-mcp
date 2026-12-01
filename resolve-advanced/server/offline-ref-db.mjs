@@ -31,15 +31,17 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+import { requireBetterSqlite3 } from './capabilities.mjs';
+import { binaryFromEnv } from './spawn-guard.mjs';
+import { hostBasename } from './host-path.mjs';
 
 const DISK_DB_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Disk Database/Resolve Projects');
+// Modern Studio installs keep the local library under "Resolve Project
+// Library" instead (issue #169) — same shape, different root name.
+const PROJECT_LIBRARY_ROOT = path.join(os.homedir(), 'Library/Application Support/Blackmagic Design/DaVinci Resolve/Resolve Project Library/Resolve Projects');
 
 function loadSqlite() {
-  try {
-    return require('better-sqlite3');
-  } catch {
-    throw new Error("offline_ref DB path needs the optional native dep 'better-sqlite3'. Install: npm i better-sqlite3");
-  }
+  return requireBetterSqlite3('The live offline-reference DB path');
 }
 
 /** Recursively locate <projectName>/Project.db under the Resolve Disk Database. */
@@ -86,8 +88,11 @@ function openDb(dbPath, writable) {
 function resolveDbPath({ projectDb, projectName }) {
   if (projectDb) return projectDb;
   if (!projectName) throw new Error('provide projectDb (path) or projectName');
-  const hits = findProjectDb(projectName);
-  if (!hits.length) throw new Error(`no Project.db found for project "${projectName}" under the Resolve Disk Database`);
+  const hits = [...new Set([
+    ...findProjectDb(projectName, DISK_DB_ROOT),
+    ...findProjectDb(projectName, PROJECT_LIBRARY_ROOT),
+  ])];
+  if (!hits.length) throw new Error(`no Project.db found for project "${projectName}" under ${DISK_DB_ROOT} or ${PROJECT_LIBRARY_ROOT}`);
   if (hits.length > 1) throw new Error(`multiple Project.db match "${projectName}": ${hits.join(', ')} — pass projectDb explicitly`);
   return hits[0];
 }
@@ -108,7 +113,7 @@ function listInProjectSqlite(opts = {}) {
 function resolveRefId(db, { referenceDbId, referenceName }) {
   if (referenceDbId) return referenceDbId;
   if (!referenceName) throw new Error('provide referenceDbId or referenceName');
-  const base = referenceName.split('/').pop();
+  const base = hostBasename(referenceName);
   const row = db.prepare('SELECT Sm2MpMedia_id AS id, Name FROM Sm2MpMedia WHERE Name = ? OR Name = ?').get(referenceName, base);
   if (!row) throw new Error(`reference clip not found in media pool by name: ${referenceName}`);
   return row.id;
@@ -298,7 +303,7 @@ async function pgResolveRefId(client, { referenceDbId, referenceName, referenceF
       'referenceName on a shared Postgres DB is unreliable (cross-project name collisions) — pass referenceFolderRoot (any folder uuid in the target project) or an MCP-verified referenceDbId',
     );
   }
-  const base = referenceName.split('/').pop();
+  const base = hostBasename(referenceName);
   const { rows } = await client.query(
     'SELECT "Sm2MpMedia_id" AS id, "Name" FROM "Sm2MpMedia" WHERE ("Name" = $1 OR "Name" = $2) AND "Sm2MpFolder_id" = ANY($3::uuid[])',
     [referenceName, base, projectFolderIds],
@@ -330,8 +335,15 @@ async function pgSelectTimeline(client, { timelineId, timelineName }) {
 function pgBackup(pg) {
   if (pg && typeof pg.__backupFn === 'function') return pg.__backupFn();
   const cfg = pgConfig(pg);
-  const out = path.join(os.tmpdir(), `offline-ref-Sm2Timeline-backup-${cfg.database}.sql`);
-  const dump = pg.pgDumpPath || 'pg_dump';
+  // The database name is caller data, so it never shapes the path: it is
+  // reduced to a safe filename, and the file goes in a fresh private directory
+  // rather than a predictable name in a shared tmp (GHSA-h2fm-rcfg-jch9).
+  const safeName = String(cfg.database).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'database';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-ref-backup-'));
+  const out = path.join(dir, `Sm2Timeline-${safeName}.sql`);
+  // The operator picks pg_dump (PATH or RESOLVE_ADVANCED_PG_DUMP); a tool call
+  // cannot. postgres.pgDumpPath used to be accepted here and was spawned as given.
+  const dump = binaryFromEnv('RESOLVE_ADVANCED_PG_DUMP', 'pg_dump');
   const env = { ...process.env };
   if (cfg.password != null) env.PGPASSWORD = String(cfg.password);
   const r = require('node:child_process').spawnSync(
@@ -341,7 +353,7 @@ function pgBackup(pg) {
   );
   if (r.status !== 0) {
     throw new Error(
-      `pg_dump backup failed (refusing to write without a backup): ${(r.stderr || r.error?.message || 'unknown').toString().slice(-300)}. Pass postgres.pgDumpPath if pg_dump isn't on PATH.`,
+      `pg_dump backup failed (refusing to write without a backup): ${(r.stderr || r.error?.message || 'unknown').toString().slice(-300)}. If pg_dump isn't on PATH, set RESOLVE_ADVANCED_PG_DUMP to its absolute path in the server environment.`,
     );
   }
   return out;
