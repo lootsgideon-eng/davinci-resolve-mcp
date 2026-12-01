@@ -41,6 +41,16 @@ server *looks* and *reads*. It does not apply grades either.
   LUT, OFX, enabled state and CDL-equivalent primaries, plus project colour
   management. Use it next to `probe_node_graph`. It is cheaper than rendering
   frames to work out what a node does.
+- **Point `describe_grade` at the right clip.** With no `track` it reads the
+  topmost clip at the playhead, which is often a title or adjustment layer, not
+  the shot being graded. Pass `track`. If a transition covers that `timecode`
+  it errors (`"Cross Dissolve" returned no node graph`), so pick a `timecode`
+  clear of the transition. `probe_node_graph` / `grade_evidence_base` by
+  `timeline_item_id` avoid both problems and add versions and colour group;
+  `describe_grade` adds the CDL numbers. (Tested on Studio 21.2.)
+- **The ungraded reference is not frame-matched.** `get_image` with
+  `media_pool_clip` returns the source's first frame, not the moment on the
+  timeline, so allow for that when comparing before and after.
 - **New LUTs and DCTLs.** `generate_lut` / `write_dctl` write only to `LUT/MCP`,
   which is safe to create. *Attaching* one to a node is still an apply, so go
   through `timeline_item_color` / `graph`, not `run_script` calling
