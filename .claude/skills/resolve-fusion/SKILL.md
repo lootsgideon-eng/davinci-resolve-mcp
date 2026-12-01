@@ -28,5 +28,17 @@ Thin router; depth stays in the kernel.
 3. Probe first (`probe_fusion_comp` / `probe_fusion_tool`) — tool availability
    and input readability vary by Resolve/Fusion build; some inputs coerce or are
    write-only. Bulk mutation needs timeline scope, not the active Fusion page.
+4. Look at the result: `get_image(source="timeline_item")` on `resolve-studio`
+   renders the comp in place. A comp that probes clean can still render black
+   or mis-framed.
+
+## Built-in server reference (Studio 21.1+)
+
+When `resolve-studio` is connected, `get_scripting_docs(document=
+"FusionToolReference.md", section="<tool name>")` gives a tool's inputs, script
+IDs, defaults and ranges for the running build. `FusionTools.md` maps tool names
+to script IDs. Check there before guessing an input name for `safe_set_inputs`.
+Build comps through `fusion_comp`, not `run_script`. The guarded path is what
+reports coerced and write-only inputs.
 
 Never modify/transcode/derive source media (AGENTS.md).

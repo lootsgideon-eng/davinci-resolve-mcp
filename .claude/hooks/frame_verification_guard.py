@@ -47,7 +47,13 @@ EVIDENCE_ACTIONS = {
     "grade_version_snapshot",
 }
 
-IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".dpx", ".exr")
+# Blackmagic's built-in server (Resolve Studio 21.1+). Users register it under
+# their own name (this repo suggests `resolve-studio`; Resolve's own setup uses
+# `davinci-resolve`), so these match by tool name on any server whose name
+# contains "resolve". This repo's own server has no tools by these names.
+BUILTIN_EVIDENCE_TOOLS = {"get_image", "get_thumbnails", "describe_grade"}
+
+IMAGE_SUFFIXES =(".png", ".jpg", ".jpeg", ".tif", ".tiff", ".dpx", ".exr")
 
 
 def decide(decision: str, reason: str) -> None:
@@ -98,6 +104,15 @@ def tool_uses(entries: List[Dict[str, Any]]):
 def has_frame_evidence(path: str) -> bool:
     for name, payload in tool_uses(transcript_entries(path)):
         if name in EVIDENCE_TOOLS:
+            return True
+
+        parts = name.split("__")
+        if (
+            len(parts) == 3
+            and parts[0] == "mcp"
+            and "resolve" in parts[1].lower()
+            and parts[2] in BUILTIN_EVIDENCE_TOOLS
+        ):
             return True
 
         if name == "mcp__davinci-resolve__timeline_item_color":

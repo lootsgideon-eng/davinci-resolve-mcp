@@ -30,6 +30,16 @@ not this repo's:
 | `MediaPoolItem` / `Folder.RemoveMotionBlur` | 21.0 | Unavailable |
 | `Project.GenerateSpeech` | 21.0 | No AI speech generation |
 
+Several of these also need an optional AI-model package installed in Resolve.
+With `resolve-studio` (Blackmagic's built-in server) connected,
+`list_extras_packages` shows which are present. Ask the user before
+`install_extras_package`, because downloads run to several GB.
+
+The built-in server's `get_image` / `get_thumbnails` show frames **as Resolve
+renders them** (graded, colour managed). This skill reads the **source file**.
+They answer different questions, so use the built-in tools for "what does the
+edit look like", and this pipeline for "what is in the footage".
+
 **This repo's own analysis stack does not depend on any of them.** `analyze_media`
 reads frames and audio off disk and runs its own vision/transcription/embedding
 tiers, so an older Resolve loses Resolve's AI features, not this pipeline. Say

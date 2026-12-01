@@ -65,7 +65,16 @@ Render an mp4 only to preview the cut, and say that is what it is.
 7. **Assemble in one call** — `media_pool create_timeline_from_clips` with
    positioned `clip_infos`. Name the timeline for the episode.
 8. **Verify** — `timeline detect_gaps_overlaps` must return zero of both, and
-   check the total duration against the target.
+   check the total duration against the target. Then look at the assembled cut:
+   with `resolve-studio` connected, `get_thumbnails(source="timeline",
+   count=24)` shows the whole timeline in one image, which catches a repeated
+   angle or a black slot the gap check cannot. For a proper screening, hand off
+   to the `cut-reviewer` agent.
+
+`get_thumbnails(source="media_pool_clip", clip_name=…)` is also a quick,
+file-free look at one clip before deciding whether it is worth analysing. It
+does **not** replace step 5: the `commit_vision` loop needs `media_analysis`
+frames.
 
 ## Shot finding at scale
 

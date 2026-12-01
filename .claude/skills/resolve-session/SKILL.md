@@ -48,6 +48,12 @@ orientation, not an audit.
    - Probe with `name in dir(obj)`. Never bare `hasattr`: on a Resolve object it
      returns `True` for every name, real or invented, so it can only say yes.
 
+   If `resolve-studio` (Blackmagic's built-in server, Studio 21.1+) is
+   connected, say so. Its `search_scripting_api` reads the stubs that ship with
+   *this* build, so it is the quickest way to settle an `unknown`. If this
+   repo's version ledger is older than the Resolve build, `get_whats_new` with
+   the ledger's last build lists what Resolve added since.
+
 3. **Report the current project.**
 
    `project_manager(action="get_current_project")`. If none is open, list
