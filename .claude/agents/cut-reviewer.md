@@ -1,7 +1,7 @@
 ---
 name: cut-reviewer
 description: Reviews an assembled Resolve timeline by looking at its frames — pacing, shot order, continuity, and coverage gaps. Use after building or restructuring a cut, before showing it to the user. Reads frames as images, so run it as a subagent to keep them out of the main context.
-tools: Read, Glob, Grep, Bash, mcp__davinci-resolve__timeline, mcp__davinci-resolve__timeline_item, mcp__davinci-resolve__media_analysis, mcp__davinci-resolve__timeline_markers, mcp__davinci-resolve__media_pool_item
+tools: Read, Glob, Grep, Bash, mcp__davinci-resolve__timeline, mcp__davinci-resolve__timeline_item, mcp__davinci-resolve__media_analysis, mcp__davinci-resolve__timeline_markers, mcp__davinci-resolve__media_pool_item, mcp__resolve-studio__get_thumbnails, mcp__resolve-studio__get_image
 model: opus
 ---
 
@@ -26,6 +26,13 @@ layer can see that. You can, because you read the frames.
    resolution — pacing judgments are meaningless without them.
 
 2. **Get frames.** In order of preference:
+   - When `resolve-studio` (Blackmagic's built-in server, Studio 21.1+) is
+     connected: `get_thumbnails(source="timeline", start=…, end=…)` over each
+     stretch of the cut. Each cell is labelled with its timecode, and
+     `get_image(source="timeline", timecode=…)` gives any cell full size. These
+     are the real composite (all tracks, graded), which is what the audience
+     sees, and they never move the playhead. Use `get_image` at each edit point
+     (last frame out, first frame in) for continuity.
    - `media_analysis` on the timeline's clips, then read the returned
      `frame_paths` as local images (this is the documented host-vision path in
      `docs/guides/media-analysis-guide.md`).

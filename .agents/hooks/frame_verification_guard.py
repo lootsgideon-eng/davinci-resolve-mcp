@@ -53,7 +53,23 @@ EVIDENCE_ACTIONS = {
     "grade_version_snapshot",
 }
 
+# Blackmagic's built-in server (Resolve Studio 21.1+). Users register it under
+# their own name (the skills suggest `resolve-studio`; Resolve's own setup uses
+# `davinci-resolve`), so these match by tool name on any server whose name
+# contains "resolve". This repo's own server has no tools by these names.
+BUILTIN_EVIDENCE_TOOLS = {"get_image", "get_thumbnails", "describe_grade"}
+
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".dpx", ".exr")
+
+
+def is_builtin_evidence(name: str) -> bool:
+    parts = name.split("__")
+    return (
+        len(parts) == 3
+        and parts[0] == "mcp"
+        and "resolve" in parts[1].lower()
+        and parts[2] in BUILTIN_EVIDENCE_TOOLS
+    )
 
 
 def decide(decision: str, reason: str) -> None:
@@ -72,7 +88,7 @@ def event_has_frame_evidence(event: Dict[str, Any]) -> bool:
     payload = event.get("tool_input") or {}
     if not isinstance(payload, dict):
         payload = {}
-    if name in EVIDENCE_TOOLS:
+    if name in EVIDENCE_TOOLS or is_builtin_evidence(name):
         return True
     if name == "mcp__davinci-resolve__timeline_item_color":
         return payload.get("action") in EVIDENCE_ACTIONS
@@ -134,7 +150,7 @@ def tool_uses(entries: List[Dict[str, Any]]):
 
 def has_frame_evidence(path: str) -> bool:
     for name, payload in tool_uses(transcript_entries(path)):
-        if name in EVIDENCE_TOOLS:
+        if name in EVIDENCE_TOOLS or is_builtin_evidence(name):
             return True
 
         if name == "mcp__davinci-resolve__timeline_item_color":

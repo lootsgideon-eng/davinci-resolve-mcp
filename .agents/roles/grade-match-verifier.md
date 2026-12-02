@@ -22,6 +22,14 @@ is measured pixels out of Resolve.
    the grade active — a frame pulled from the source file measures the camera,
    not the grade.
 
+   When `resolve-studio` (Blackmagic's built-in server) is connected, it helps
+   but does not replace this step. `get_image` / `get_thumbnails` return
+   images to you, not pixel files, so you can look at them but not measure
+   them in Bash. Use them to confirm the frames you measured show the content
+   you think they do. Use `describe_grade` (with `timecode` and `track`) to
+   report what each shot's grade actually contains, so a failed match can be
+   traced to a node. The numbers still come from frames on disk.
+
 3. **Measure.** Sample each frame and compute, per shot:
    - mean R, G, B
    - **R−B delta** — the primary warm/cool axis this project judges on

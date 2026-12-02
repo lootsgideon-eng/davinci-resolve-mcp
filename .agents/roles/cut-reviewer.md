@@ -19,6 +19,13 @@ layer can see that. You can, because you read the frames.
    resolution — pacing judgments are meaningless without them.
 
 2. **Get frames.** In order of preference:
+   - When `resolve-studio` (Blackmagic's built-in server, Studio 21.1+) is
+     connected: `get_thumbnails(source="timeline", start=…, end=…)` over each
+     stretch of the cut. Each cell is labelled with its timecode, and
+     `get_image(source="timeline", timecode=…)` gives any cell full size. These
+     are the real composite (all tracks, graded), which is what the audience
+     sees, and they never move the playhead. Use `get_image` at each edit point
+     (last frame out, first frame in) for continuity.
    - `media_analysis` on the timeline's clips, then read the returned
      `frame_paths` as local images (this is the documented host-vision path in
      `docs/guides/media-analysis-guide.md`).

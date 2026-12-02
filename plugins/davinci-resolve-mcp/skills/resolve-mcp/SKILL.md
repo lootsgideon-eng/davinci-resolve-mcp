@@ -20,6 +20,39 @@ skill does not auto-load the others; it points at them.
 Rule of thumb: compute grades, QC, and conform math offline; apply the result
 live. Node never drives Resolve.
 
+## Blackmagic's built-in server (Studio 21.1+)
+
+Resolve Studio 21.1 and later ships its own MCP server, `ResolveMCP.exe` in
+the Resolve install folder. Register it as **`resolve-studio`**, which is the
+name this repo's skills and agents use. Resolve's own *File > Setup AI
+Assistants* calls it `davinci-resolve`, which clashes with this repo's live
+server, so one would replace the other. It runs alongside both servers above.
+Use it where it is strongest, and leave edits to the guarded tools.
+
+| Need | Use on `resolve-studio` |
+|---|---|
+| See a rendered frame (timeline, one clip, ungraded source, photo) | `get_image` |
+| See a whole clip or timeline at once, as one labelled grid | `get_thumbnails` |
+| Read what a grade's nodes actually contain, with CDL equivalents | `describe_grade` |
+| Write a LUT or DCTL | `generate_lut`, `write_dctl` (files land in `LUT/MCP`) |
+| Check whether a scripting call exists on *this* build | `search_scripting_api`, `get_scripting_api` |
+| Learn what changed in Resolve since your training | `get_whats_new` (on Studio 21.2 its changelog stops at 21.0.4; nothing for 21.1 or 21.2, so check those elsewhere) |
+| Fusion tool input IDs and DCTL syntax | `get_scripting_docs` |
+| Optional AI-model packages some API calls need | `list_extras_packages` (ask before `install_extras_package`, downloads are GBs) |
+
+Its `run_script` / `run_script_unsafe` run raw Python with no guards: no dry
+run, no snapshot, no read-back, and the opt-in hooks in `.claude/hooks/` cannot
+see what a script does. So:
+
+- **Change the project through this repo's guarded tools** (`safe_*`, `timeline`,
+  `media_pool`, …). Use `run_script` only for a gap no guarded tool covers,
+  say so, and take a recoverable snapshot first (`grade_version_snapshot`, a
+  timeline duplicate, or a project export).
+- **Never use `run_script_unsafe` on source media.** It has full disk access, and
+  the source-media rule ([AGENTS.md](https://github.com/samuelgursky/davinci-resolve-mcp/blob/main/AGENTS.md)) applies to it exactly as to a shell command.
+- `get_image`, `get_thumbnails` and `describe_grade` never move the playhead.
+  Prefer them over guarded tools that do.
+
 ## Domains
 
 | Task | Skill | Kernel | Any-MCP-client prompt |
@@ -89,7 +122,9 @@ offer the call and let it fail.
   relink, or derive source media unless explicitly asked. Outputs go to sidecars,
   scratch, or the analysis project root.
 - **Frame-first color**: inspect Resolve-rendered frames before applying any
-  grade/look/LUT/CDL/DRX, and preserve a recoverable grade version.
+  grade/look/LUT/CDL/DRX, and preserve a recoverable grade version. When
+  `resolve-studio` is connected, `get_thumbnails` / `get_image` is the quickest
+  way to do it.
 - **Guards refuse rather than fabricate** on the advanced server — read a
   "refused" message before retrying (usually wrong value space, log-encoded
   frames, missing media, or a missing optional dep; call the advanced

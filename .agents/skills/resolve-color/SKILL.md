@@ -21,10 +21,43 @@ manuals — it tells you which one to open and the rules that cross both servers
 |---|---|---|
 | Drive a **running** Resolve | `davinci-resolve` (Python, live) | `timeline_item_color`, `graph`, `gallery_stills`, `color_group` |
 | Compute a grade **offline** from frames, or read/write `.drx`/`.drp` grades with **no Resolve open** | `davinci-resolve-advanced` (Node) | `drx`, `drp`, `project_db`, `provenance` |
+| **See** and **read** a grade in a running Resolve (Studio 21.1+) | `resolve-studio` (Blackmagic built-in) | `get_image`, `get_thumbnails`, `describe_grade`, `generate_lut`, `write_dctl` |
 
 **Division of labor:** the advanced server *computes* a grade and writes an
 apply-ready `.drx`; **applying** it is the live server's job
-(`timeline_item_color.safe_apply_drx`). Node never drives Resolve.
+(`timeline_item_color.safe_apply_drx`). Node never drives Resolve. The built-in
+server *looks* and *reads*. It does not apply grades either.
+
+### Using the built-in server for colour
+
+- **Before / after.** `get_image(source="media_pool_clip", clip_name=…)` is the
+  ungraded source. `get_image(source="timeline_item")` is the clip grade alone.
+  `get_image(source="timeline")` is the full composite with the timeline grade.
+  All three are colour managed, but the display LUT is **not** applied. Say so
+  when judging a look that relies on one.
+- **Detail.** `get_image` downscales to 1024 px. For skin, noise or banding, crop
+  with `roi_*` and raise `max_dimension` instead of trusting a small frame.
+- **Read the grade before touching it.** `describe_grade` lists each node's tools,
+  LUT, OFX, enabled state and CDL-equivalent primaries, plus project colour
+  management. Use it next to `probe_node_graph`. It is cheaper than rendering
+  frames to work out what a node does.
+- **Point `describe_grade` at the right clip.** With no `track` it reads the
+  topmost clip at the playhead, which is often a title or adjustment layer, not
+  the shot being graded. Pass `track`. If a transition covers that `timecode`
+  it errors (`"Cross Dissolve" returned no node graph`), so pick a `timecode`
+  clear of the transition. `probe_node_graph` / `grade_evidence_base` by
+  `timeline_item_id` avoid both problems and add versions and colour group;
+  `describe_grade` adds the CDL numbers. (Tested on Studio 21.2.)
+- **The ungraded reference is not frame-matched.** `get_image` with
+  `media_pool_clip` returns the source's first frame, not the moment on the
+  timeline, so allow for that when comparing before and after.
+- **New LUTs and DCTLs.** `generate_lut` / `write_dctl` write only to `LUT/MCP`,
+  which is safe to create. *Attaching* one to a node is still an apply, so go
+  through `timeline_item_color` / `graph`, not `run_script` calling
+  `Graph.SetLUT`. A raw script skips the snapshot and the frame-first hook.
+- **Measuring stays file-based.** These tools hand back images, not pixel files,
+  so numeric checks (`assess_grade`, `scope_read`, the grade-match-verifier)
+  still need frames on disk.
 
 ## What this build cannot do (check before you offer it)
 
@@ -51,7 +84,8 @@ are the fallback when a live surface turns out to be missing.
 
 Before applying any grade, look, shot match, LUT, CDL, DRX, or copied grade to a
 real timeline, **inspect representative Resolve-rendered frames** (thumbnails,
-contact sheets, Gallery stills, marker frames, or a scratch-only visual report).
+contact sheets, Gallery stills, marker frames, `resolve-studio` `get_thumbnails` /
+`get_image`, or a scratch-only visual report).
 Compare bypass/current/after at matched timecodes when the API allows, and
 restore the prior version/node state after any temporary bypass. Never grade
 from metadata, graph availability, or a style label alone unless the user
